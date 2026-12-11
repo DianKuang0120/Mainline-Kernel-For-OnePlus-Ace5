@@ -882,8 +882,8 @@ static int imx480_probe(struct i2c_client *client)
 		return dev_err_probe(sensor->dev, ret,
 				     "failed to get regulators\n");
 
-	sensor->reset_gpio = devm_gpiod_get_optional(sensor->dev, "reset",
-						     GPIOD_OUT_HIGH);
+	sensor->reset_gpio = devm_gpiod_get(sensor->dev, "reset",
+					    GPIOD_OUT_HIGH);
 	if (IS_ERR(sensor->reset_gpio))
 		return dev_err_probe(sensor->dev, PTR_ERR(sensor->reset_gpio),
 				     "failed to get reset gpio\n");
