@@ -768,6 +768,13 @@ struct qcom_battmgr {
 
 	bool service_up;
 
+	/*
+	 * @shutdown is set when the auxiliary device is removed.  Workers use
+	 * it to avoid re-arming themselves once removal has cancelled them,
+	 * which would otherwise leave a timer pending on freed memory.
+	 */
+	bool shutdown;
+
 	struct qcom_battmgr_info info;
 	struct qcom_battmgr_status status;
 	struct qcom_battmgr_ac ac;
@@ -5016,7 +5023,7 @@ out_unlock:
 
 	if (cancel_cp)
 		qcom_battmgr_oneplus_policy_cancel_cp(battmgr);
-	else if (reschedule)
+	else if (reschedule && !READ_ONCE(battmgr->shutdown))
 		queue_delayed_work(system_long_wq,
 			&battmgr->oneplus_policy_monitor_work,
 			msecs_to_jiffies(BATTMGR_ONEPLUS_POLICY_CHECK_MS));
@@ -5128,7 +5135,8 @@ record_error:
 
 out_unlock:
 	mutex_unlock(&battmgr->lock);
-	if (READ_ONCE(battmgr->oneplus_policy_auto_start))
+	if (READ_ONCE(battmgr->oneplus_policy_auto_start) &&
+	    !READ_ONCE(battmgr->shutdown))
 		queue_delayed_work(system_long_wq,
 			&battmgr->oneplus_policy_auto_work,
 			msecs_to_jiffies(
@@ -5404,7 +5412,8 @@ out_unlock:
 		schedule_work(&battmgr->enable_work);
 	if (stop)
 		qcom_battmgr_oneplus_dual_request_stop(battmgr);
-	if (reschedule && READ_ONCE(battmgr->oneplus_dual_auto_enabled))
+	if (reschedule && READ_ONCE(battmgr->oneplus_dual_auto_enabled) &&
+	    !READ_ONCE(battmgr->shutdown))
 		mod_delayed_work(system_long_wq,
 			&battmgr->oneplus_dual_auto_watch_work,
 			msecs_to_jiffies(BATTMGR_ONEPLUS_DUAL_AUTO_CHECK_MS));
@@ -7410,6 +7419,10 @@ static void qcom_battmgr_oplus_otg_worker(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&battmgr->lock);
+	if (battmgr->shutdown) {
+		mutex_unlock(&battmgr->lock);
+		return;
+	}
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
 					    USB_OPLUS_OTG_VBUS_ENABLE, enable);
 	mutex_unlock(&battmgr->lock);
@@ -7457,6 +7470,14 @@ static void qcom_battmgr_oplus_keepalive_worker(struct work_struct *work)
 		dev_dbg(battmgr->dev, "OEM keepalive poll failed: %d\n", ret);
 
 	mutex_unlock(&battmgr->lock);
+
+	/*
+	 * Only re-arm while the device is still alive.  Removing the device
+	 * cancels this work, so re-arming after the cancel would leave a timer
+	 * queued on memory that is about to be freed.
+	 */
+	if (READ_ONCE(battmgr->shutdown))
+		return;
 
 	schedule_delayed_work(&battmgr->oplus_keepalive_work,
 			      msecs_to_jiffies(BATTMGR_OPLUS_KEEPALIVE_INTERVAL_MS));
@@ -7525,6 +7546,9 @@ static const struct attribute_group qcom_battmgr_oplus_group = {
 static void qcom_battmgr_pdr_notify(void *priv, int state)
 {
 	struct qcom_battmgr *battmgr = priv;
+
+	if (READ_ONCE(battmgr->shutdown))
+		return;
 
 	if (state == SERVREG_SERVICE_STATE_UP) {
 		WRITE_ONCE(battmgr->service_up, true);
@@ -7894,6 +7918,14 @@ static void qcom_battmgr_remove(struct auxiliary_device *adev)
 	if (!battmgr)
 		return;
 
+	/*
+	 * Mark the device as going away before cancelling anything: the
+	 * workers use this flag to avoid re-arming themselves once their
+	 * cancellation has run, and the PDR callback uses it to avoid
+	 * queueing new work on a device that is being removed.
+	 */
+	WRITE_ONCE(battmgr->shutdown, true);
+
 	WRITE_ONCE(battmgr->oneplus_dual_auto_enabled, false);
 	cancel_delayed_work_sync(&battmgr->oneplus_dual_auto_watch_work);
 	mutex_lock(&battmgr->lock);
@@ -7920,6 +7952,8 @@ static void qcom_battmgr_remove(struct auxiliary_device *adev)
 	cancel_delayed_work_sync(&battmgr->oneplus_policy_monitor_work);
 	cancel_work_sync(&battmgr->oneplus_policy_work);
 	cancel_work_sync(&battmgr->enable_work);
+	cancel_work_sync(&battmgr->otg_work);
+	cancel_delayed_work_sync(&battmgr->oplus_keepalive_work);
 }
 
 static const struct auxiliary_device_id qcom_battmgr_id_table[] = {
