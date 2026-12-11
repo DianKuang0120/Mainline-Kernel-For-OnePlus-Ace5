@@ -463,7 +463,10 @@ static int imx906_probe(struct i2c_client *client)
 	if (IS_ERR(s->clk))
 		return dev_err_probe(dev, PTR_ERR(s->clk), "no clock\n");
 
-	s->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+	s->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+	if (IS_ERR(s->reset_gpio))
+		return dev_err_probe(dev, PTR_ERR(s->reset_gpio),
+				     "failed to get reset GPIO\n");
 
 	for (i = 0; i < ARRAY_SIZE(imx906_supply_names); i++)
 		s->supplies[i].supply = imx906_supply_names[i];
