@@ -1854,23 +1854,10 @@
     
     	oneplus,up-threshold = <5000>;
     	oneplus,mid-threshold = <22000>;
-    
-    	pinctrl-names = "default";
-    	pinctrl-0 = <&hall_interrupt_input>;
-    
-    	interrupt-parent = <&tlmm>;
-    	interrupts = <99 IRQ_TYPE_LEVEL_LOW>;
 	};
 };
 
 &tlmm {
-	hall_interrupt_input: hall-interrupt-input-state {
-		pins = "gpio99";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-up;
-	};
-
 	/* NXP SN220T NFC: IRQ (gpio75), VEN (gpio34) + CLKREQ (gpio35) */
 	nfc_int_active: nfc-int-active-state {
 		pins = "gpio75";
