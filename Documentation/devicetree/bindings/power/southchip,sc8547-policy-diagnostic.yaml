@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/southchip,sc8547-policy-diagnostic.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Southchip SC8547 charge-pump policy diagnostic
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description: >
+  The SC8547 policy diagnostic correlates the telemetry of the USB power
+  supply with the state of the SC8547 charge pumps, so that the behaviour of
+  the source and of the charge pumps can be inspected.
+
+  The diagnostic is read-only.  It performs no source negotiation and no
+  charge-pump writes.
+
+properties:
+  compatible:
+    const: southchip,sc8547-policy-diagnostic
+
+  southchip,charge-pump:
+    description: Phandle of the SC8547 dual charge-pump coordinator.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  southchip,usb-power-supply-name:
+    description: Name of the USB power supply correlated with the charge-pump state.
+    $ref: /schemas/types.yaml#/definitions/string
+
+required:
+  - compatible
+  - southchip,charge-pump
+  - southchip,usb-power-supply-name
+
+additionalProperties: false
+
+examples:
+  - |
+    sc8547-policy {
+        compatible = "southchip,sc8547-policy-diagnostic";
+        southchip,charge-pump = <&sc8547_dual>;
+        southchip,usb-power-supply-name = "qcom-battmgr-usb";
+    };
