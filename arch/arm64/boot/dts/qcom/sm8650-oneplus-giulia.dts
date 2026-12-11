@@ -1823,10 +1823,6 @@
 		southchip,experimental-pulse-ratio-error-max-uv = <250000>;
 		southchip,experimental-tdie-max-mc = <70000>;
 
-		ovp_reg = <0x36>;
-		ocp_reg = <0x0e>;
-		oplus,pps_ocp_max = <3600>;
-
 		interrupt-parent = <&tlmm>;
 		interrupts = <8 IRQ_TYPE_EDGE_FALLING>;
 
@@ -1868,10 +1864,6 @@
 		southchip,experimental-start-reference-max-uv = <4350000>;
 		southchip,experimental-pulse-ratio-error-max-uv = <250000>;
 		southchip,experimental-tdie-max-mc = <70000>;
-
-		ovp_reg = <0x36>;
-		ocp_reg = <0x0e>;
-		oplus,pps_ocp_max = <3600>;
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <15 IRQ_TYPE_EDGE_FALLING>;
