@@ -1724,7 +1724,7 @@
 	clock-frequency = <400000>;
 
 	sc8547_master: charger@6a {
-		compatible = "southchip,sc8547";
+		compatible = "southchip,sc8547d";
 		reg = <0x6a>;
 
 		southchip,master;
@@ -1770,7 +1770,7 @@
 	clock-frequency = <400000>;
 
 	sc8547_slave: charger@6a {
-		compatible = "southchip,sc8547";
+		compatible = "southchip,sc8547d";
 		reg = <0x6a>;
 
 		southchip,role = "secondary";
