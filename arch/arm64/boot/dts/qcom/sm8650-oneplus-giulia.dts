@@ -1279,7 +1279,6 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
-		input-enable;
 	};
 
 	sc8547_slave_int_default: sc8547-slave-int-default-state {
@@ -1287,7 +1286,6 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
-		input-enable;
 	};
 
 	spkr_l_reset_default: spkr-l-reset-default-state {
@@ -1895,7 +1893,6 @@
 		function = "gpio";
 		drive-strength = <2>;
 		bias-pull-up;
-		input-enable;
 	};
 
 	/* NXP SN220T NFC: IRQ (gpio75), VEN (gpio34) + CLKREQ (gpio35) */
