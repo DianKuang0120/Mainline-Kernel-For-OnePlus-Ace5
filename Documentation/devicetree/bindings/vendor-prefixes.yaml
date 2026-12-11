@@ -1487,6 +1487,8 @@ patternProperties:
     description: ShineWorld Innovations
   "^shiratech,.*":
     description: Shiratech Solutions
+  "^si,.*":
+    description: SI-IN
   "^si-en,.*":
     description: Si-En Technology Ltd.
   "^si-linux,.*":
