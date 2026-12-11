@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/si,sia9177.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: SI-IN SIA9177 digital smart amplifier
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description:
+  The SI-IN SIA9177 is an I2C controlled digital smart amplifier for smartphone
+  speakers.  The device is registered as an ASoC component with a single DAI
+  and is initialized from a firmware blob that is loaded from the firmware
+  partition.  The blob holds the configuration of all channels of a device,
+  si,channel selects the channel that is used by this amplifier.
+
+properties:
+  compatible:
+    description: SI-IN SIA9177 digital smart amplifier.
+    enum:
+      - si,sia9177
+
+  reg:
+    description: I2C address of the amplifier.
+    maxItems: 1
+
+  '#sound-dai-cells':
+    description:
+      The amplifier does not use any DAI specific cells.
+    const: 0
+
+  reset-gpios:
+    description:
+      GPIO used to reset the amplifier.  The GPIO is driven high while the
+      amplifier is held in reset and low while it is running.
+    maxItems: 1
+
+  firmware-name:
+    description:
+      Name of the firmware file that holds the amplifier configuration.
+      Defaults to "sipa.bin".
+    maxItems: 1
+
+  sound-name-prefix:
+    description:
+      Sound prefix of the amplifier.  It is used by the sound card to build
+      the names of the audio components.
+    $ref: /schemas/types.yaml#/definitions/string
+
+  si,channel:
+    description:
+      Index of the amplifier channel in the firmware configuration.  The
+      firmware holds the configuration of up to eight channels and the
+      selected channel must be enabled in the firmware.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 0
+    maximum: 7
+
+required:
+  - compatible
+  - reg
+  - '#sound-dai-cells'
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        amplifier@6c {
+            compatible = "si,sia9177";
+            reg = <0x6c>;
+            reset-gpios = <&tlmm 173 GPIO_ACTIVE_HIGH>;
+            si,channel = <0>;
+            sound-name-prefix = "SpkrLeft";
+            #sound-dai-cells = <0>;
+        };
+    };
+...
