@@ -1881,6 +1881,31 @@
 	};
 };
 
+/ {
+	/*
+	 * Read-only coordinator for the two SC8547 charge pumps.  It exposes
+	 * the aggregated pump state and, unlike the single-pump driver, knows
+	 * about both devices.  The dual charge-pump controls stay disabled
+	 * unless southchip,allow-experimental-dual-cp is set.
+	 */
+	sc8547_dual: sc8547-dual {
+		compatible = "southchip,sc8547-dual-experimental";
+		southchip,primary = <&sc8547_master>;
+		southchip,secondary = <&sc8547_slave>;
+	};
+
+	/*
+	 * Read-only source/SC8547 diagnostic layer: correlates the Qualcomm
+	 * USB power-supply telemetry with the dual charge-pump state.  It
+	 * performs no source or charge-pump writes.
+	 */
+	sc8547-policy {
+		compatible = "southchip,sc8547-policy-diagnostic";
+		southchip,charge-pump = <&sc8547_dual>;
+		southchip,usb-power-supply-name = "qcom-battmgr-usb";
+	};
+};
+
 /* ---------- AK09970 hall-effect slider ---------- */
 &i2c_hub_8 {
 	status = "okay";
