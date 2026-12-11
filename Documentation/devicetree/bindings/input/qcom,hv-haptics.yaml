@@ -1,0 +1,509 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/qcom,hv-haptics.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm HV Haptics controller
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description: |
+  The Qualcomm HV haptics controller is a haptic actuator driver which is
+  found in the PMICs of the recent Qualcomm SoCs. The controller is able to
+  play back a waveform pattern, a stream of samples or a brake pattern and it
+  is usually connected to a linear resonant actuator (LRA) or to an
+  electromagnetic resonant motor (ERM).
+
+  The effects which are played back by the controller are described by child
+  nodes of the controller node. A child node which holds a qcom,effect-id
+  property describes an effect, a child node which holds a qcom,primitive-id
+  property describes a primitive.
+
+properties:
+  compatible:
+    enum:
+      - qcom,hv-haptics
+      - qcom,pm8350b-haptics
+      - qcom,pm5100-haptics
+
+  reg:
+    description: |
+      Register base addresses of the haptic controller blocks. The first entry
+      is the base address of the configuration registers, the second one the
+      base address of the pattern and effect registers and the optional third
+      one the base address of the boost converter registers. The third entry
+      is only required when the controller is not powered externally.
+    minItems: 2
+    maxItems: 3
+
+  interrupts:
+    description: |
+      Interrupt line of the haptic controller. The only interrupt supported by
+      the driver is the "fifo-empty" interrupt, which is raised when the FIFO
+      of the controller runs empty.
+    maxItems: 1
+
+  interrupt-names:
+    description: |
+      Name of the interrupt line of the haptic controller. It has to be
+      "fifo-empty".
+    items:
+      - const: fifo-empty
+
+  qcom,hpwr-supply:
+    description: |
+      Regulator supplying the haptic controller when the controller is not
+      powered externally.
+
+  qcom,hpwr-voltage-mv:
+    description: |
+      Voltage of the haptic controller in millivolts. It has to be specified
+      when the qcom,hpwr-supply property is present.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 4000
+
+  nvmem:
+    description: |
+      Phandle to the nvmem device which holds the configuration of the haptic
+      controller.
+    maxItems: 1
+
+  nvmem-cells:
+    description: |
+      Phandle to the nvmem cell which holds the closed loop brake calibration
+      data of the haptic controller.
+    maxItems: 1
+
+  qcom,pbs-client:
+    description: |
+      Phandle to the PBS client which is used to access the secure world.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  qcom,vmax-mv:
+    description: |
+      Maximum voltage of the haptic actuator in millivolts.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 10999
+    default: 5000
+
+  qcom,fifo-vmax-mv:
+    description: |
+      Maximum voltage of the haptic actuator in millivolts while a FIFO
+      stream is played back. It defaults to the value of the qcom,vmax-mv
+      property.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 10999
+
+  qcom,cl-vmax-mv:
+    description: |
+      Maximum voltage of the haptic actuator in millivolts while the closed
+      loop brake is played back.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 10999
+    default: 2000
+
+  qcom,old-steady-vmax-mv:
+    description: |
+      Maximum voltage of the haptic actuator in millivolts which is used by
+      the legacy steady state playback.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 10999
+    default: 9700
+
+  qcom,vibrator-type:
+    description: |
+      Type of the haptic actuator which is connected to the controller.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum:
+      - 809
+      - 8151
+      - 9999
+    default: 8151
+
+  qcom,cal-data-restore:
+    description: |
+      Restore the calibration data of the haptic actuator when the controller
+      is powered up.
+    type: boolean
+
+  oplus,livetap_support:
+    description: |
+      Support the livetap feature of the haptic actuator.
+    type: boolean
+
+  qcom,disable-pm-ops:
+    description: |
+      Do not use the power management callbacks of the controller.
+    type: boolean
+
+  qcom,vbat-low-soc:
+    description: |
+      State of charge of the battery in percent below which the haptic
+      actuator is not allowed to play back.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 100
+
+  qcom,vbat-low-soc-cold:
+    description: |
+      State of charge of the battery in percent below which the haptic
+      actuator is not allowed to play back when the battery is cold.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 100
+
+  qcom,vbat-low-temp:
+    description: |
+      Battery temperature below which the haptic actuator is not allowed to
+      play back. The unit of the value is the one of the battery temperature
+      which is reported by the power supply driver.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  qcom,vbat-low-fifo-vmax-mv:
+    description: |
+      Maximum voltage of the haptic actuator in millivolts while a FIFO
+      stream is played back and the battery is low.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  qcom,fifo-empty-threshold:
+    description: |
+      Number of the samples which are left in the FIFO of the controller when
+      the "fifo-empty" interrupt is raised.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  qcom,brake-mode:
+    description: |
+      Brake mode of the haptic actuator. 0 is the open loop brake, 1 is the
+      closed loop brake, 2 is the predicted brake and 3 is the automatic brake.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum:
+      - 0
+      - 1
+      - 2
+      - 3
+    default: 3
+
+  qcom,brake-disable:
+    description: |
+      Do not play back the brake pattern of the haptic actuator.
+    type: boolean
+
+  qcom,brake-pattern:
+    description: |
+      Brake pattern of the haptic actuator. Every sample of the pattern is
+      made of a brake strength and of a brake period.
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    maxItems: 8
+
+  qcom,use-erm:
+    description: |
+      The haptic actuator is an electromagnetic resonant motor (ERM) instead
+      of a linear resonant actuator (LRA). The qcom,lra-period-us property is
+      not needed in this case.
+    type: boolean
+
+  qcom,lra-period-us:
+    description: |
+      Period of the linear resonant actuator (LRA) in microseconds. It is
+      required unless the qcom,use-erm property is set.
+    minimum: 1
+    maximum: 20475
+
+  qcom,drv-sig-shape:
+    description: |
+      Waveform shape of the drive signal. 0 is a square wave, 1 is a sine wave
+      and 2 is no modulation.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum:
+      - 0
+      - 1
+      - 2
+    default: 1
+
+  qcom,brake-sig-shape:
+    description: |
+      Waveform shape of the brake signal. 0 is a square wave, 1 is a sine wave
+      and 2 is no modulation.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum:
+      - 0
+      - 1
+      - 2
+    default: 1
+
+  qcom,brake-sine-gain:
+    description: |
+      Gain of the sine wave of the brake signal. 0 is a gain of one, 1 is a
+      gain of two, 2 is a gain of four and 3 is a gain of eight.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum:
+      - 0
+      - 1
+      - 2
+      - 3
+    default: 0
+
+  qcom,rt-imp-detect:
+    description: |
+      Measure the impedance of the haptic actuator in real time.
+    type: boolean
+
+patternProperties:
+  "^effect-[0-9a-z-]+$":
+    type: object
+    description: |
+      Effect which is played back by the haptic controller.
+    properties:
+      qcom,effect-id:
+        description: |
+          Identifier of the effect.
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+      qcom,wf-vmax-mv:
+        description: |
+          Maximum voltage of the haptic actuator in millivolts while the
+          effect is played back.
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 10999
+
+      qcom,wf-pattern-data:
+        description: |
+          Waveform pattern of the effect. The pattern is made of up to eight
+          samples and every sample is made of an amplitude, of a period and
+          of a flag which doubles the period of the LRA.
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        maxItems: 24
+
+      qcom,wf-pattern-preload:
+        description: |
+          Preload the waveform pattern of the effect into the controller
+          before it is played back.
+        type: boolean
+
+      qcom,wf-pattern-period-us:
+        description: |
+          Period of the waveform pattern of the effect in microseconds.
+        minimum: 1
+        maximum: 20475
+
+      qcom,wf-fifo-data:
+        description: |
+          Samples which are streamed to the controller by the FIFO.
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+
+      qcom,wf-fifo-period:
+        description: |
+          Period of the samples which are streamed to the controller by the
+          FIFO. It is required when the qcom,wf-fifo-data property is present.
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 13
+
+      qcom,wf-fifo-preload:
+        description: |
+          Preload the FIFO samples of the effect into the controller before
+          they are played back.
+        type: boolean
+
+      qcom,wf-brake-mode:
+        description: |
+          Brake mode of the effect. 0 is the open loop brake, 1 is the closed
+          loop brake, 2 is the predicted brake and 3 is the automatic brake.
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum:
+          - 0
+          - 1
+          - 2
+          - 3
+
+      qcom,wf-brake-sine-gain:
+        description: |
+          Gain of the sine wave of the brake signal of the effect. 0 is a gain
+          of one, 1 is a gain of two, 2 is a gain of four and 3 is a gain of
+          eight.
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum:
+          - 0
+          - 1
+          - 2
+          - 3
+
+      qcom,wf-brake-disable:
+        description: |
+          Do not play back the brake pattern of the effect.
+        type: boolean
+
+      qcom,wf-brake-pattern:
+        description: |
+          Brake pattern of the effect. Every sample of the pattern is made of
+          a brake strength and of a brake period.
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        maxItems: 8
+
+      qcom,wf-auto-res-disable:
+        description: |
+          Do not let the controller stop the effect on its own.
+        type: boolean
+
+    required:
+      - qcom,effect-id
+
+    additionalProperties: false
+
+  "^primitive-[0-9a-z-]+$":
+    type: object
+    description: |
+      Primitive which is played back by the haptic controller.
+    properties:
+      qcom,primitive-id:
+        description: |
+          Identifier of the primitive.
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+      qcom,wf-vmax-mv:
+        description: |
+          Maximum voltage of the haptic actuator in millivolts while the
+          primitive is played back.
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 10999
+
+      qcom,wf-pattern-data:
+        description: |
+          Waveform pattern of the primitive. The pattern is made of up to
+          eight samples and every sample is made of an amplitude, of a period
+          and of a flag which doubles the period of the LRA.
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        maxItems: 24
+
+      qcom,wf-pattern-preload:
+        description: |
+          Preload the waveform pattern of the primitive into the controller
+          before it is played back.
+        type: boolean
+
+      qcom,wf-pattern-period-us:
+        description: |
+          Period of the waveform pattern of the primitive in microseconds.
+        minimum: 1
+        maximum: 20475
+
+      qcom,wf-fifo-data:
+        description: |
+          Samples which are streamed to the controller by the FIFO.
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+
+      qcom,wf-fifo-period:
+        description: |
+          Period of the samples which are streamed to the controller by the
+          FIFO. It is required when the qcom,wf-fifo-data property is present.
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 13
+
+      qcom,wf-fifo-preload:
+        description: |
+          Preload the FIFO samples of the primitive into the controller
+          before they are played back.
+        type: boolean
+
+      qcom,wf-brake-mode:
+        description: |
+          Brake mode of the primitive. 0 is the open loop brake, 1 is the
+          closed loop brake, 2 is the predicted brake and 3 is the automatic
+          brake.
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum:
+          - 0
+          - 1
+          - 2
+          - 3
+
+      qcom,wf-brake-sine-gain:
+        description: |
+          Gain of the sine wave of the brake signal of the primitive. 0 is a
+          gain of one, 1 is a gain of two, 2 is a gain of four and 3 is a gain
+          of eight.
+        $ref: /schemas/types.yaml#/definitions/uint32
+        enum:
+          - 0
+          - 1
+          - 2
+          - 3
+
+      qcom,wf-brake-disable:
+        description: |
+          Do not play back the brake pattern of the primitive.
+        type: boolean
+
+      qcom,wf-brake-pattern:
+        description: |
+          Brake pattern of the primitive. Every sample of the pattern is made
+          of a brake strength and of a brake period.
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        maxItems: 8
+
+      qcom,wf-auto-res-disable:
+        description: |
+          Do not let the controller stop the primitive on its own.
+        type: boolean
+
+    required:
+      - qcom,primitive-id
+
+    additionalProperties: false
+
+  "^qcom,hap-swr-slave-reg.*$":
+    type: object
+    description: |
+      Regulator which provides the power of the haptic controller through the
+      switched mode power supply of the PMIC.
+    properties:
+      regulator-name:
+        description: |
+          Name of the regulator of the haptic controller.
+        $ref: /schemas/types.yaml#/definitions/string
+
+    additionalProperties: false
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - interrupt-names
+  - qcom,lra-period-us
+
+additionalProperties: false
+
+examples:
+  - |
+    pmic {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        haptics@f000 {
+            compatible = "qcom,hv-haptics";
+            reg = <0xf000 0xf100 0xf200>;
+            interrupts = <7 0xf0 1>;
+            interrupt-names = "fifo-empty";
+            qcom,vmax-mv = <1260>;
+            qcom,fifo-vmax-mv = <7700>;
+            qcom,brake-mode = <0>;
+            qcom,lra-period-us = <5882>;
+            qcom,drv-sig-shape = <1>;
+            qcom,brake-sig-shape = <1>;
+            qcom,fifo-empty-threshold = <480>;
+
+            qcom,hap-swr-slave-reg {
+                regulator-name = "hap-swr-slave-reg";
+            };
+
+            effect-click {
+                qcom,effect-id = <0>;
+                qcom,wf-vmax-mv = <1800>;
+                qcom,wf-pattern-preload;
+                qcom,wf-pattern-data = <0x1ff 0x00 0x00>,
+                                         <0x1ff 0x00 0x01>,
+                                         <0x1ff 0x01 0x00>,
+                                         <0x180 0x02 0x00>;
+            };
+        };
+    };
