@@ -1274,20 +1274,6 @@
 		bias-pull-down;
 	};
 
-	sc8547_master_int_default: sc8547-master-int-default-state {
-		pins = "gpio8";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-up;
-	};
-
-	sc8547_slave_int_default: sc8547-slave-int-default-state {
-		pins = "gpio15";
-		function = "gpio";
-		drive-strength = <2>;
-		bias-pull-up;
-	};
-
 	spkr_l_reset_default: spkr-l-reset-default-state {
 		pins = "gpio173";
 		function = "gpio";
@@ -1776,11 +1762,6 @@
 		southchip,experimental-pulse-ratio-error-max-uv = <250000>;
 		southchip,experimental-tdie-max-mc = <70000>;
 
-		interrupt-parent = <&tlmm>;
-		interrupts = <8 IRQ_TYPE_EDGE_FALLING>;
-
-		pinctrl-names = "default";
-		pinctrl-0 = <&sc8547_master_int_default>;
 	};
 };
 
@@ -1818,11 +1799,6 @@
 		southchip,experimental-pulse-ratio-error-max-uv = <250000>;
 		southchip,experimental-tdie-max-mc = <70000>;
 
-		interrupt-parent = <&tlmm>;
-		interrupts = <15 IRQ_TYPE_EDGE_FALLING>;
-
-		pinctrl-names = "default";
-		pinctrl-0 = <&sc8547_slave_int_default>;
 	};
 };
 
