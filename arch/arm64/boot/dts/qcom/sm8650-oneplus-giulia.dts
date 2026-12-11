@@ -65,8 +65,10 @@
 		 * OnePlus PPS charge-pump bring-up gates (qcom_battmgr OnePlus
 		 * PPS patch).  The 2:1 policy service requires the whole chain:
 		 * read-buffer -> fixed-5V -> 5.5V -> 9V -> 2:1 ramp -> 5m run ->
-		 * policy, with auto-start.  The secondary/dual gates are left
-		 * disabled; enable them only when testing the dual-pump path.
+		 * policy.  Auto-start is not enabled here; add
+		 * oneplus,pps-policy-auto-start to arm the policy on the next
+		 * source attachment.  The secondary and dual gates are enabled
+		 * for the dual-pump bring-up.
 		 */
 		oneplus,pps-read-buffer;
 		oneplus,pps-fixed-5v;
