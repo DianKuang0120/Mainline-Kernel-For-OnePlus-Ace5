@@ -1864,9 +1864,6 @@
 		vddio-supply = <&vreg_l1b_1p8>;
 
 		#io-channel-cells = <1>;
-
-		pinctrl-names = "default";
-		pinctrl-0 = <&hall_interrupt_input>;
 	};
 };
 
@@ -1881,6 +1878,9 @@
     
     	oneplus,up-threshold = <5000>;
     	oneplus,mid-threshold = <22000>;
+    
+    	pinctrl-names = "default";
+    	pinctrl-0 = <&hall_interrupt_input>;
     
     	interrupt-parent = <&tlmm>;
     	interrupts = <99 IRQ_TYPE_LEVEL_LOW>;
