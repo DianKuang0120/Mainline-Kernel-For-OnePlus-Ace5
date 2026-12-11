@@ -27,7 +27,10 @@ properties:
 
   interrupts:
     maxItems: 1
-    description: Finger down and up events.
+    description: >
+      Finger down and up events. Optional: a sensor that is driven from the
+      secure world reports finger events through the touch controller instead,
+      and the driver requests the interrupt optionally.
 
   reset-gpios:
     maxItems: 1
@@ -45,7 +48,6 @@ properties:
 
 required:
   - compatible
-  - interrupts
   - reset-gpios
   - vdd-supply
 
