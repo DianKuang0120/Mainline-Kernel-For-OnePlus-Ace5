@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/sony,imx906.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Sony IMX906 CMOS Image Sensor
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description: |
+  The Sony IMX906 (LYT-700) is a stacked 50 megapixel CMOS image sensor
+  used in the main camera of the OnePlus Ace 5 (Qualcomm SM8650
+  "Giulia"). The sensor is connected to the camera subsystem over a
+  3-lane MIPI CSI-2 C-PHY interface.
+
+  The sensor is controlled over I2C, requires an external clock and six
+  power rails: analog (avdd), digital (dvdd), I/O (dovdd), autofocus (vaf)
+  and two vendor specific rails (v_custom1, v_custom2). The module also
+  carries an EEPROM with per unit lens shading (QSC) calibration data
+  which the driver reads from I2C address 0x50.
+
+properties:
+  compatible:
+    const: sony,imx906
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+    description: |
+      Sensor external clock. The driver sets the clock rate to 19200000 Hz
+      when the sensor is powered on.
+
+  assigned-clocks:
+    maxItems: 1
+    description: |
+      Clock assigned to the sensor. Its rate is used as the sensor
+      external clock and therefore has to be 19200000 Hz.
+
+  assigned-clock-rates:
+    maxItems: 1
+    description: |
+      Rate in Hz assigned to the sensor clock. Must be 19200000 (19.2 MHz).
+
+  power-domains:
+    maxItems: 1
+    description: |
+      Camera core clock domain powering the sensor. The property is not
+      parsed by the driver itself, it is handled by the generic power
+      domain code.
+
+  reset-gpios:
+    maxItems: 1
+    description: |
+      GPIO connected to the XSHUTDOWN (reset) pin of the sensor. The pin is
+      active low. The driver acquires the GPIO as optional, but drives it
+      unconditionally when the sensor is powered on and off.
+
+  avdd-supply:
+    description: |
+      Analog power supply of the sensor.
+
+  dvdd-supply:
+    description: |
+      Digital power supply of the sensor.
+
+  dovdd-supply:
+    description: |
+      I/O (interface) power supply of the sensor.
+
+  vaf-supply:
+    description: |
+      Autofocus (AF) power supply of the sensor module.
+
+  v_custom1-supply:
+    description: |
+      Vendor specific power supply rail of the sensor module.
+
+  v_custom2-supply:
+    description: |
+      Vendor specific power supply rail of the sensor module.
+
+  pinctrl-0:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 1
+    description: |
+      Default pin configuration of the sensor.
+
+  pinctrl-1:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 1
+    description: |
+      Sleep pin configuration of the sensor.
+
+  pinctrl-names:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    description: |
+      Names of the pin configurations, "default" and "sleep".
+
+  port:
+    $ref: /schemas/graph.yaml#/$defs/port-base
+    additionalProperties: false
+
+    properties:
+      endpoint:
+        type: object
+        additionalProperties: false
+
+        properties:
+          remote-endpoint:
+            $ref: /schemas/types.yaml#/definitions/phandle
+            description: |
+              Phandle to the endpoint of the remote CSI-2 receiver.
+
+          bus-type:
+            $ref: /schemas/types.yaml#/definitions/uint32
+            enum: [ 1 ]
+            description: |
+              Data bus type. Must be MEDIA_BUS_TYPE_CSI2_CPHY (1), the
+              sensor is connected with a MIPI CSI-2 C-PHY link.
+
+          data-lanes:
+            $ref: /schemas/types.yaml#/definitions/uint32-array
+            minItems: 1
+            maxItems: 3
+            description: |
+              Physical indexes of the data lanes used by the sensor. The
+              sensor uses a 3-lane C-PHY trio.
+
+          link-frequencies:
+            $ref: /schemas/types.yaml#/definitions/uint64-array
+            minItems: 1
+            maxItems: 1
+            description: |
+              Frequency of the MIPI CSI-2 link in Hz. The driver default
+              is 2490000000 Hz.
+
+        required:
+          - remote-endpoint
+          - bus-type
+          - data-lanes
+          - link-frequencies
+
+    required:
+      - endpoint
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - reset-gpios
+  - avdd-supply
+  - dvdd-supply
+  - dovdd-supply
+  - vaf-supply
+  - v_custom1-supply
+  - v_custom2-supply
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/qcom,camcc-sdm845.h>
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/media/video-interfaces.h>
+
+    camera@1a {
+        compatible = "sony,imx906";
+        reg = <0x1a>;
+
+        clocks = <&camcc CAM_CC_MCLK1_CLK>;
+        assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+        assigned-clock-rates = <19200000>;
+        power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+
+        reset-gpios = <&tlmm 82 GPIO_ACTIVE_LOW>;
+        pinctrl-0 = <&cam1_default>;
+        pinctrl-1 = <&cam1_sleep>;
+        pinctrl-names = "default", "sleep";
+
+        avdd-supply = <&vreg_l6m_1p8>;
+        dvdd-supply = <&vreg_l1m_1p1>;
+        dovdd-supply = <&vreg_l5m_1p8>;
+        vaf-supply = <&vreg_l7m_2p96>;
+        v_custom1-supply = <&vreg_l3m_2p8>;
+        v_custom2-supply = <&vreg_l7m_2p96>;
+
+        port {
+            imx906_ep: endpoint {
+                remote-endpoint = <&csiphy1_ep>;
+                bus-type = <MEDIA_BUS_TYPE_CSI2_CPHY>;
+                data-lanes = <0 1 2>;
+                link-frequencies = /bits/ 64 <2490000000>;
+            };
+        };
+    };
