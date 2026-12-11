@@ -52,6 +52,12 @@ properties:
               - qcom,x1e80100-pmic-glink
           - const: qcom,sm8550-pmic-glink
           - const: qcom,pmic-glink
+      - items:
+          - enum:
+              - oplus,sm8650-pmic-glink
+          - const: qcom,sm8650-pmic-glink
+          - const: qcom,sm8550-pmic-glink
+          - const: qcom,pmic-glink
 
   '#address-cells':
     const: 1
@@ -170,11 +176,11 @@ properties:
       starts the primary for seven seconds, and requires the primary to remain
       active while the secondary runs for five seconds. After both pumps pass
       active/current checks, it follows the vendor third-party PPS control
-      shape: raise the shared PPS voltage in at most five 40-mV steps at 3 A,
-      wait 500 ms and check both pumps after each step, then stop when aggregate
-      pump IBUS is within 100 mA of 2 A. It never exceeds a 200-mV increase and
-      returns the request to the baseline voltage at 1.75 A before either run
-      finishes.
+      shape, raising the shared PPS voltage in at most five 40-mV steps at
+      3 A, waiting 500 ms and checking both pumps after each step, then
+      stopping when aggregate pump IBUS is within 100 mA of 2 A. It never
+      exceeds a 200-mV increase and returns the request to the baseline
+      voltage at 1.75 A before either run finishes.
       Every exit cancels any active primary run, restores both pump profiles,
       requests fixed 5 V, and verifies both pumps off. It requires the
       independent secondary-pump gate.
