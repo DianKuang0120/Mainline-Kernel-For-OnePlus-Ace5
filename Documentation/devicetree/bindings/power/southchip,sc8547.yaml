@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/southchip,sc8547.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Southchip SC8547 series charge pump
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description:
+  The SC8547 family from Southchip Semiconductor is a charge-pump based
+  battery charger that is connected over I2C.  A single pump is described by
+  one node and is registered as a power supply.  Boards with two pumps
+  describe them with two nodes and use southchip,role to tell the primary
+  pump from the secondary one.
+
+  The driver is telemetry only by default.  All charge-pump write controls
+  are development features that stay disabled unless the board opts in with
+  southchip,allow-experimental-control.
+
+properties:
+  compatible:
+    description:
+      Southchip SC8547 series charge pump.  The device ID register tells the
+      exact variant apart, the compatible only selects the default profile.
+    enum:
+      - southchip,sc8547
+      - southchip,sc8547a
+      - southchip,sc8547d
+
+  reg:
+    description: I2C address of the charge pump.
+    maxItems: 1
+
+  southchip,role:
+    description:
+      Role of the charge pump.  "primary" is the pump that owns the charger
+      policy, "secondary" follows the primary pump.  Without the property the
+      pump is used stand-alone.
+    $ref: /schemas/types.yaml#/definitions/string
+    enum:
+      - primary
+      - secondary
+
+  southchip,master:
+    description:
+      Legacy marker for the primary pump of a dual-pump setup.  It is only
+      used when southchip,role is missing.
+    type: boolean
+    deprecated: true
+
+  southchip,psy-name:
+    description:
+      Name of the power supply device that is registered for this charge
+      pump.  Defaults to "sc8547-<bus>-<address>" when the property is
+      missing.
+    $ref: /schemas/types.yaml#/definitions/string
+
+  southchip,allow-experimental-control:
+    description:
+      Development only opt-in that enables the charge-pump write controls.
+      Without this property the driver only reports telemetry.
+    type: boolean
+
+  southchip,allow-experimental-cp-enable:
+    description:
+      Development only opt-in that allows the charge pump to be enabled
+      manually.  It requires southchip,allow-experimental-control and a
+      complete voltage window.
+    type: boolean
+
+  southchip,allow-experimental-cp-pulse:
+    description:
+      Development only opt-in that allows a bounded charge-pump pulse with
+      the 2:1 startup limits.  It requires southchip,allow-experimental-control
+      and a complete voltage window.
+    type: boolean
+
+  southchip,experimental-reg00:
+    description:
+      Raw value of the battery overvoltage protection register (0x00) that is
+      programmed when the experimental profile is applied.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+
+  southchip,experimental-reg01:
+    description:
+      Raw value of the battery overcurrent protection register (0x01) that is
+      programmed when the experimental profile is applied.  Optional.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+
+  southchip,experimental-reg02:
+    description:
+      Raw value of the AC overvoltage protection register (0x02) that is
+      programmed when the experimental profile is applied.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+
+  southchip,experimental-reg04:
+    description:
+      Raw value of the VBUS overvoltage protection register (0x04) that is
+      programmed when the experimental profile is applied.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+
+  southchip,experimental-reg05:
+    description:
+      Raw value of the input current (IBUS) protection register (0x05) that is
+      programmed when the experimental profile is applied.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+
+  southchip,experimental-reg0d:
+    description:
+      Raw value of the PMID to output (VOUT) over/undervoltage protection
+      register (0x0d) that is programmed when the experimental profile is
+      applied.  Optional.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xff
+
+  southchip,experimental-vbus-min-uv:
+    description:
+      Lower bound of the VBUS voltage window in microvolts that the charge
+      pump is allowed to run in.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  southchip,experimental-vbus-max-uv:
+    description:
+      Upper bound of the VBUS voltage window in microvolts that the charge
+      pump is allowed to run in.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  southchip,experimental-vbat-min-uv:
+    description:
+      Lower bound of the battery voltage window in microvolts that the charge
+      pump is allowed to run in.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  southchip,experimental-vbat-max-uv:
+    description:
+      Upper bound of the battery voltage window in microvolts that the charge
+      pump is allowed to run in.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  southchip,experimental-pulse-vbus-min-uv:
+    description:
+      Lower bound of the VBUS voltage in microvolts that is required before a
+      bounded charge-pump pulse may be started.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  southchip,experimental-start-delta-uv:
+    description:
+      Voltage margin in microvolts that is added to the 2:1 startup target
+      voltage of a bounded charge-pump pulse.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  southchip,experimental-start-overshoot-max-uv:
+    description:
+      Maximum voltage overshoot in microvolts that the 2:1 startup target of a
+      bounded charge-pump pulse may cause.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  southchip,experimental-start-reference-max-uv:
+    description:
+      Maximum reference voltage in microvolts that the 2:1 startup target of a
+      bounded charge-pump pulse is calculated from.  Defaults to the upper
+      bound of the battery voltage window.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  southchip,experimental-pulse-ratio-error-max-uv:
+    description:
+      Maximum voltage error in microvolts that the measured charge-pump ratio
+      is allowed to deviate from the requested 2:1 ratio.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  southchip,experimental-tdie-max-mc:
+    description:
+      Maximum die temperature in milli degrees Celsius that a bounded
+      charge-pump pulse is allowed to start at.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+allOf:
+  - if:
+      required:
+        - southchip,allow-experimental-control
+    then:
+      required:
+        - southchip,experimental-reg00
+        - southchip,experimental-reg02
+        - southchip,experimental-reg04
+        - southchip,experimental-reg05
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        charger@6a {
+            compatible = "southchip,sc8547";
+            reg = <0x6a>;
+            southchip,role = "primary";
+            southchip,psy-name = "sc8547-primary";
+        };
+    };
+...
