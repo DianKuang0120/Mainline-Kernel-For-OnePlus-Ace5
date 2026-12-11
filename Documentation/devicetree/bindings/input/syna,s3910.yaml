@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/syna,s3910.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Synaptics S3910 Touchscreen Controller
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description: |
+  The Synaptics S3910 is a capacitive touchscreen controller with an SPI
+  interface. The controller reports the position, the pressure and the major
+  size of every touch contact.
+
+  The panel geometry is normally reported by the controller firmware, so the
+  touchscreen-size-x and touchscreen-size-y properties are usually left out.
+
+properties:
+  compatible:
+    const: syna,s3910
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    description: |
+      Interrupt line of the touchscreen controller. The interrupt is asserted
+      while the controller has data to report.
+    maxItems: 1
+
+  interrupts-extended:
+    description: |
+      Interrupt line of the touchscreen controller. The interrupt is asserted
+      while the controller has data to report.
+    maxItems: 1
+
+  reset-gpios:
+    description: |
+      GPIO connected to the reset line of the touchscreen controller. The line
+      is driven low while the controller is held in reset.
+    maxItems: 1
+
+  vdd-supply:
+    description: |
+      Regulator supplying the digital power rail of the touchscreen controller.
+
+  avdd-supply:
+    description: |
+      Regulator supplying the analog power rail of the touchscreen controller.
+
+  spi-max-frequency:
+    description: |
+      Maximum SPI clock frequency supported by the touchscreen controller.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  touchscreen-min-x:
+    description: |
+      Minimum X coordinate reported by the touchscreen. Overrides the minimum
+      X coordinate reported by the controller firmware.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 0
+
+  touchscreen-size-x:
+    description: |
+      Horizontal resolution of the touchscreen (maximum X coordinate reported
+      + 1). Overrides the resolution reported by the controller firmware.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  touchscreen-fuzz-x:
+    description: |
+      Horizontal noise value of the absolute input device, in pixels.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  touchscreen-min-y:
+    description: |
+      Minimum Y coordinate reported by the touchscreen. Overrides the minimum
+      Y coordinate reported by the controller firmware.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    default: 0
+
+  touchscreen-size-y:
+    description: |
+      Vertical resolution of the touchscreen (maximum Y coordinate reported
+      + 1). Overrides the resolution reported by the controller firmware.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  touchscreen-fuzz-y:
+    description: |
+      Vertical noise value of the absolute input device, in pixels.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  touchscreen-max-pressure:
+    description: |
+      Maximum pressure reported by the touchscreen. The pressure is reported in
+      an arbitrary range which depends on the controller.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  touchscreen-fuzz-pressure:
+    description: |
+      Pressure noise value of the absolute input device. The pressure is
+      reported in an arbitrary range which depends on the controller.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  touchscreen-inverted-x:
+    description: |
+      X axis is inverted.
+    type: boolean
+
+  touchscreen-inverted-y:
+    description: |
+      Y axis is inverted.
+    type: boolean
+
+  touchscreen-swapped-x-y:
+    description: |
+      X and Y axes are swapped. The swapping is done after inverting the axes.
+    type: boolean
+
+dependencies:
+  touchscreen-size-x: [touchscreen-size-y]
+  touchscreen-size-y: [touchscreen-size-x]
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - vdd-supply
+  - avdd-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/irq.h>
+    #include <dt-bindings/gpio/gpio.h>
+
+    touchscreen@0 {
+        compatible = "syna,s3910";
+        reg = <0>;
+        interrupts-extended = <&tlmm 162 IRQ_TYPE_LEVEL_LOW>;
+        reset-gpios = <&tlmm 161 GPIO_ACTIVE_LOW>;
+        vdd-supply = <&vreg_l4b_1p8>;
+        avdd-supply = <&ts_avdd>;
+        spi-max-frequency = <19000000>;
+    };
