@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/ovti,ov02b10.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: OmniVision OV02B10 CMOS Image Sensor
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description: |
+  The OmniVision OV02B10 is a 2 megapixel CMOS image sensor used in the
+  macro camera of the OnePlus Ace 5 (Qualcomm SM8650 "Giulia"). The sensor
+  is connected to the camera subsystem over a single-lane MIPI CSI-2 D-PHY
+  interface.
+
+  The sensor is controlled over I2C, requires an external 24 MHz clock and
+  two power rails: analog (avdd) and I/O (dovdd).
+
+properties:
+  compatible:
+    const: ovti,ov02b10
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+    description: |
+      Sensor external clock. The driver only supports a 24 MHz clock
+      (OV02B10_XVCLK_FREQ) and fails to probe with any other rate.
+
+  assigned-clocks:
+    maxItems: 1
+    description: |
+      Clock assigned to the sensor. Its rate is used as the sensor
+      external clock and therefore has to be 24000000 Hz.
+
+  assigned-clock-rates:
+    maxItems: 1
+    description: |
+      Rate in Hz assigned to the sensor clock. Must be 24000000 (24 MHz).
+
+  power-domains:
+    maxItems: 1
+    description: |
+      Camera core clock domain powering the sensor. The property is not
+      parsed by the driver itself, it is handled by the generic power
+      domain code.
+
+  reset-gpios:
+    maxItems: 1
+    description: |
+      GPIO connected to the reset pin of the sensor. The pin is active
+      low. The GPIO is optional, the driver only drives it when it is
+      present.
+
+  pwdn-gpios:
+    maxItems: 1
+    description: |
+      GPIO connected to the power down (standby) pin of the sensor. The
+      GPIO is optional, the driver only drives it when it is present.
+
+  avdd-supply:
+    description: |
+      Analog power supply of the sensor.
+
+  dovdd-supply:
+    description: |
+      I/O (interface) power supply of the sensor.
+
+  pinctrl-0:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 1
+    description: |
+      Default pin configuration of the sensor.
+
+  pinctrl-1:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    maxItems: 1
+    description: |
+      Sleep pin configuration of the sensor.
+
+  pinctrl-names:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    description: |
+      Names of the pin configurations, "default" and "sleep".
+
+  port:
+    $ref: /schemas/graph.yaml#/$defs/port-base
+    additionalProperties: false
+
+    properties:
+      endpoint:
+        type: object
+        additionalProperties: false
+
+        properties:
+          remote-endpoint:
+            $ref: /schemas/types.yaml#/definitions/phandle
+            description: |
+              Phandle to the endpoint of the remote CSI-2 receiver.
+
+          data-lanes:
+            $ref: /schemas/types.yaml#/definitions/uint32-array
+            minItems: 1
+            maxItems: 1
+            description: |
+              Physical index of the data lane used by the sensor. The
+              driver requires exactly one data lane.
+
+          link-frequencies:
+            $ref: /schemas/types.yaml#/definitions/uint64-array
+            minItems: 1
+            maxItems: 1
+            description: |
+              Frequency of the MIPI CSI-2 link in Hz. The driver only
+              supports 360000000 Hz.
+
+        required:
+          - remote-endpoint
+          - data-lanes
+          - link-frequencies
+
+    required:
+      - endpoint
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - avdd-supply
+  - dovdd-supply
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/qcom,camcc-sdm845.h>
+    #include <dt-bindings/gpio/gpio.h>
+
+    camera@3d {
+        compatible = "ovti,ov02b10";
+        reg = <0x3d>;
+
+        clocks = <&camcc CAM_CC_MCLK0_CLK>;
+        assigned-clocks = <&camcc CAM_CC_MCLK0_CLK>;
+        assigned-clock-rates = <24000000>;
+        power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
+
+        reset-gpios = <&tlmm 110 GPIO_ACTIVE_LOW>;
+        pinctrl-0 = <&cam0_default>;
+        pinctrl-1 = <&cam0_sleep>;
+        pinctrl-names = "default", "sleep";
+
+        avdd-supply = <&vreg_l4m_2p8>;
+        dovdd-supply = <&vreg_l5m_1p8>;
+
+        port {
+            ov02b10_ep: endpoint {
+                remote-endpoint = <&csiphy3_ep>;
+                data-lanes = <0>;
+                link-frequencies = /bits/ 64 <360000000>;
+            };
+        };
+    };
