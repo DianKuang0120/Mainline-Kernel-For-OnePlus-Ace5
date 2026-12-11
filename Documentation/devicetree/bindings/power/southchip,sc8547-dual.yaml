@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/southchip,sc8547-dual.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Southchip SC8547 dual charge-pump coordinator
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description: >
+  The SC8547 dual charge-pump coordinator groups the two SC8547 charge pumps
+  of a device so that their state can be observed as one entity.
+
+  The coordinator does not drive the pumps itself.  It looks up the two
+  single-pump devices and exposes their aggregated state.  The write controls
+  of the coordinator stay disabled unless
+  southchip,allow-experimental-dual-cp is set, which is a development-only
+  opt-in.
+
+properties:
+  compatible:
+    const: southchip,sc8547-dual-experimental
+
+  southchip,primary:
+    description: Phandle of the primary SC8547 charge-pump device.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  southchip,secondary:
+    description: Phandle of the secondary SC8547 charge-pump device.
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  southchip,allow-experimental-dual-cp:
+    type: boolean
+    description: >
+      Development-only opt-in that exposes the dual charge-pump write
+      controls.  No charger policy or source negotiation is implemented, so
+      this must not be enabled in a daily-driver build.
+
+required:
+  - compatible
+  - southchip,primary
+  - southchip,secondary
+
+additionalProperties: false
+
+examples:
+  - |
+    sc8547-dual {
+        compatible = "southchip,sc8547-dual-experimental";
+        southchip,primary = <&sc8547_primary>;
+        southchip,secondary = <&sc8547_secondary>;
+    };
