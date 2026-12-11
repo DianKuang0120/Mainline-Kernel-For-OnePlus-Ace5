@@ -21,6 +21,7 @@
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
+#include <linux/stdarg.h>
 #include <linux/sysfs.h>
 #include <linux/math.h>
 #include <linux/units.h>
@@ -2565,6 +2566,32 @@ restore_source:
 }
 static DEVICE_ATTR_RW(oneplus_pps_secondary_500ms);
 
+/*
+ * The OnePlus diagnostic attributes can produce more text than a sysfs
+ * buffer can hold.  sysfs_emit_at() refuses to write at or past PAGE_SIZE
+ * and the sysfs core warns about a short buffer, so every emission has to
+ * be bounded.  scnprintf() reports the number of bytes actually written,
+ * which keeps the returned length below PAGE_SIZE.
+ */
+static int qcom_battmgr_oneplus_sysfs_emit_at(char *buf, int len,
+					      const char *fmt, ...)
+{
+	va_list args;
+	int ret;
+
+	if (len >= PAGE_SIZE - 1)
+		return len;
+
+	va_start(args, fmt);
+	ret = scnprintf(buf + len, PAGE_SIZE - len, fmt, args);
+	va_end(args);
+
+	if (ret < 0)
+		return len;
+
+	return len + ret;
+}
+
 static ssize_t oneplus_pps_dual_500ms_show(struct device *dev,
 					    struct device_attribute *attr,
 					    char *buf)
@@ -2887,7 +2914,7 @@ static ssize_t oneplus_pps_dual_500ms_show(struct device *dev,
 	if (!running && !valid)
 		return sysfs_emit(buf, "not_run\n");
 
-	len = sysfs_emit(buf,
+	len = qcom_battmgr_oneplus_sysfs_emit_at(buf, 0,
 		"revision=%s state=%s mode=%s running=%u rc=%d current_ma=%u boost_ma=%u boost_ms=%u boost_step_mv=%u boost_steps=%u boost_target_ua=%u primary_run_ms=%u secondary_run_ms=%u primary_settle_ms=%u idle_settle_ms=%u precondition_5v_rc=%d ramp_rc=%d\n"
 		"ramp_diag=stage:%s/vbat_uv:%u/vbat_attempts:%u/vbat_cache:%u/primary_vin_uv:%u/primary_output_uv:%u/primary_adc_attempts:%u/primary_prepare_rc:%d/secondary_vin_uv:%u/secondary_output_uv:%u/secondary_adc_attempts:%u/secondary_prepare_rc:%d/pump_target_mv:%u/source_request_mv:%u/feedback_attempts:%u/feedback_stable_samples:%u\n"
 		"entry_derate=rc:%d/from_mv:%u/to_mv:%u/step_mv:%u/settle_ms:%u\n"
@@ -2943,7 +2970,7 @@ static ssize_t oneplus_pps_dual_500ms_show(struct device *dev,
 		pre_secondary_off_rc,
 		final_primary_off_rc, final_secondary_off_rc,
 		primary_cleanup_rc, secondary_cleanup_rc, source_restore_rc);
-	len += sysfs_emit_at(buf, len,
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len,
 		"hold=rc:%d/duration_ms:%u/sample_ms:%u/samples:%u/records:%u/adjustments:%u/up:%u/down:%u/up_pending:%u/up_required:%u/up_step_mv:%u/down_step_mv:%u/emergency:%u/emergency_recovered:%u/emergency_streak:%u/emergency_streak_max:%u/emergency_streak_limit:%u/full_confirmed:%u/full_checks:%u/full_vnow_uv:%u/full_ibat_max_ua:%u/full_capacity_min:%u/full_required:%u/vnow_cv_active:%u/vnow_cv_steps:%u/vnow_cv_enter_uv:%u/vnow_cv_release_uv:%u/vnow_cv_step_mv:%u/output_taper:%u/output_taper_steps:%u/soft_ibus_ua:%u/emergency_max_ua:%u/emergency_step_mv:%u/max_mv:%u/output_limited:%u\n",
 		hold_rc, continuous_run ? 0 : BATTMGR_ONEPLUS_CP_DUAL_HOLD_MS,
 		BATTMGR_ONEPLUS_CP_DUAL_HOLD_SAMPLE_MS, hold_samples,
@@ -2970,7 +2997,7 @@ static ssize_t oneplus_pps_dual_500ms_show(struct device *dev,
 		BATTMGR_ONEPLUS_CP_DUAL_EMERGENCY_IBUS_MAX_UA,
 		BATTMGR_ONEPLUS_CP_DUAL_EMERGENCY_STEP_MV,
 		hold_max_request_mv, hold_output_limited);
-	len += sysfs_emit_at(buf, len,
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len,
 		"output_guard=primary_soft_uv:%u/primary_hard_uv:%u/secondary_soft_uv:%u/secondary_hard_uv:%u/path_soft_uv:%u/path_hard_uv:%u/primary_uv:%u/secondary_uv:%u/path_uv:%u/primary_max_uv:%u/secondary_max_uv:%u/path_max_uv:%u\n",
 		BATTMGR_ONEPLUS_CP_DUAL_PRIMARY_TAPER_UV,
 		BATTMGR_ONEPLUS_CP_2TO1_VBAT_MAX_UV,
@@ -2981,13 +3008,13 @@ static ssize_t oneplus_pps_dual_500ms_show(struct device *dev,
 		hold_primary_output_uv, hold_secondary_output_uv,
 		hold_path_drop_uv, hold_primary_output_max_uv,
 		hold_secondary_output_max_uv, hold_path_drop_max_uv);
-	len += sysfs_emit_at(buf, len,
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len,
 		"ibus_guard=max_ua:%u/physical_max_ua:%u/adc_ceiling_ua:%u/rechecks:%u/recoveries:%u\n",
 		BATTMGR_ONEPLUS_CP_DUAL_IBUS_MAX_UA,
 		BATTMGR_ONEPLUS_CP_DUAL_EMERGENCY_IBUS_MAX_UA,
 		BATTMGR_ONEPLUS_CP_DUAL_EMERGENCY_IBUS_ADC_MAX_UA,
 		ibus_rechecks, ibus_recoveries);
-	len += sysfs_emit_at(buf, len,
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len,
 		"monitor=checks:%u/rc:%d/usb_online:%u/vbat_terminal_uv:%u/vbat_ocv_est_uv:%u/ibat_ua:%d/capacity:%u/vnow_start_max_uv:%u/vnow_hard_max_uv:%u/temp_decic:%d/temp_min_decic:%d/temp_max_decic:%d\n",
 		monitor_checks, monitor_rc, monitor_usb_online,
 		monitor_vbat_uv, monitor_vbat_ocv_uv, monitor_ibat_ua,
@@ -2995,14 +3022,14 @@ static ssize_t oneplus_pps_dual_500ms_show(struct device *dev,
 		BATTMGR_ONEPLUS_CP_2TO1_VBAT_MAX_UV,
 		monitor_temp_decic, BATTMGR_ONEPLUS_POLICY_TEMP_MIN_DECIC,
 		BATTMGR_ONEPLUS_POLICY_TEMP_MAX_DECIC);
-	len += sysfs_emit_at(buf, len,
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len,
 		"post_stop=rc:%d/settle_ms:%u/vbat_terminal_uv:%u/vbat_ocv_est_uv:%u/ibat_ua:%d\n",
 		post_stop_rc, BATTMGR_ONEPLUS_CP_DUAL_POST_STOP_SETTLE_MS,
 		post_stop_vbat_uv, post_stop_vbat_ocv_uv,
 		post_stop_ibat_ua);
-	len += sysfs_emit_at(buf, len,
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len,
 		"voltage_sources=policy:gauge-vnow/full:gauge-vnow/ocv:gauge-ocv-diagnostic/primary:sc8547-vbat/secondary:sc8547-vout\n");
-	len += sysfs_emit_at(buf, len,
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len,
 		"voltage_snapshot=valid:%u/source_request_mv:%u/terminal_uv:%u/ocv_est_uv:%u/terminal_minus_ocv_uv:%lld/primary_uv:%u/primary_minus_terminal_uv:%lld/secondary_uv:%u/secondary_minus_terminal_uv:%lld/source_minus_2x_terminal_uv:%lld/source_minus_2x_primary_uv:%lld\n",
 		voltage_snapshot_valid, monitor_source_request_mv,
 		monitor_vbat_uv, monitor_vbat_ocv_uv,
@@ -3010,35 +3037,45 @@ static ssize_t oneplus_pps_dual_500ms_show(struct device *dev,
 		primary_minus_terminal_uv, monitor_secondary_output_uv,
 		secondary_minus_terminal_uv, source_minus_2x_terminal_uv,
 		source_minus_2x_primary_uv);
-	len += sysfs_emit_at(buf, len,
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len,
 		"voltage_relax=valid:%u/loaded_terminal_uv:%u/post_stop_terminal_uv:%u/relax_uv:%lld/loaded_ibat_ua:%d/post_stop_ibat_ua:%d\n",
 		voltage_relax_valid, monitor_vbat_uv, post_stop_vbat_uv,
 		post_stop_relax_uv, monitor_ibat_ua, post_stop_ibat_ua);
-	len += sysfs_emit_at(buf, len, "ramp_trace=");
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len, "ramp_trace=");
 	for (i = 0; i < min_t(u32, ramp_feedback_attempts,
-				     BATTMGR_ONEPLUS_CP_FEEDBACK_RECORDS); i++)
-		len += sysfs_emit_at(buf, len, "%s%u/%u", i ? "," : "",
+				     BATTMGR_ONEPLUS_CP_FEEDBACK_RECORDS); i++) {
+		len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len, "%s%u/%u",
+				     i ? "," : "",
 				     ramp_feedback_request_mv[i],
 				     ramp_feedback_vin_uv[i]);
-	len += sysfs_emit_at(buf, len, "\n");
-	len += sysfs_emit_at(buf, len, "boost_trace=");
+		if (len >= PAGE_SIZE - 1)
+			break;
+	}
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len, "\n");
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len, "boost_trace=");
 	for (i = 0; i < min_t(u32, boost_attempts,
-				     BATTMGR_ONEPLUS_CP_DUAL_BOOST_STEPS); i++)
-		len += sysfs_emit_at(buf, len, "%s%u/%u/%u", i ? "," : "",
+				     BATTMGR_ONEPLUS_CP_DUAL_BOOST_STEPS); i++) {
+		len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len, "%s%u/%u/%u",
+				     i ? "," : "",
 				     boost_request_mv[i],
 				     boost_primary_ibus_ua[i],
 				     boost_secondary_ibus_ua[i]);
-	len += sysfs_emit_at(buf, len, "\n");
-	len += sysfs_emit_at(buf, len, "hold_trace=");
+		if (len >= PAGE_SIZE - 1)
+			break;
+	}
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len, "\n");
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len, "hold_trace=");
 	for (i = 0; i < min_t(u32, hold_records,
 				     BATTMGR_ONEPLUS_CP_DUAL_HOLD_RECORDS); i++) {
-		len += sysfs_emit_at(buf, len, "%s%u:%u/%u/%u",
+		len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len, "%s%u:%u/%u/%u",
 				     i ? "," : "", hold_sample_no[i],
 				     hold_request_mv[i],
 				     hold_primary_ibus_ua[i],
 				     hold_secondary_ibus_ua[i]);
+		if (len >= PAGE_SIZE - 1)
+			break;
 	}
-	len += sysfs_emit_at(buf, len, "\n");
+	len += qcom_battmgr_oneplus_sysfs_emit_at(buf, len, "\n");
 
 	return len;
 }
