@@ -1959,7 +1959,7 @@
 
 / {
     hypervisor {
-        compatible = "qcom,gunyah-hypervisor", "gunyah-hypervisor", "simple-bus";
+        compatible = "gunyah-hypervisor", "simple-bus";
         #address-cells = <2>;
         #size-cells = <0>;
     
