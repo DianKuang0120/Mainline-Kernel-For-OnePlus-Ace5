@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/boe,aa577.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: BOE AA577 AMOLED DSI Panel
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description: |
+  The BOE AA577 (AA577P-3-A0020) is a 6.78 inch AMOLED DSI panel with
+  display compression (DSC) support. It is used in the OnePlus Ace 5,
+  code named "giulia", together with a Qualcomm SM8650 SoC.
+
+  The panel is driven by the boe,aa577 panel driver and expects three
+  regulators, a reset GPIO and a DSI host connected to its input port.
+  The pinctrl settings used to configure the panel reset and vertical sync
+  lines are provided by the common pinctrl properties.
+
+properties:
+  compatible:
+    items:
+      - const: boe,aa577
+
+  reg:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+    description: |
+      GPIO used to reset the panel. The GPIO is asserted by the driver
+      while the panel is initialized.
+
+  vddio-supply:
+    description: |
+      Regulator supplying the panel I/O voltage (VDDIO, 1.8 V on the
+      OnePlus Ace 5).
+
+  vci-supply:
+    description: |
+      Regulator supplying the panel bias voltage (VCI, 3.0 V on the
+      OnePlus Ace 5).
+
+  vout-supply:
+    description: |
+      Regulator supplying the panel display voltage (ELVDD/ELVSS).
+
+  hdr-enabled:
+    type: boolean
+    description: |
+      Indicates that the panel supports HDR operation. If set, the driver
+      reports HDR sink metadata and advertises a HDR capable EDID.
+
+  hdr-peak-brightness:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: |
+      Peak luminance of the panel in cd/m² (nits). Only used when
+      hdr-enabled is set, in which case it is reported as the maximum
+      luminance of the connector.
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+  - vddio-supply
+  - vci-supply
+  - vout-supply
+  - port
+
+additionalProperties: false
+
+examples:
+  - |
+    panel@0 {
+        compatible = "boe,aa577";
+        reg = <0>;
+
+        vddio-supply = <&vreg_l12b_1p8>;
+        vci-supply = <&vreg_l13b_3p0>;
+        vout-supply = <&panel_vout>;
+
+        reset-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
+
+        hdr-enabled;
+        hdr-peak-brightness = <2000>;
+
+        pinctrl-names = "default", "sleep";
+        pinctrl-0 = <&disp0_reset_n_active>, <&mdp_vsync>;
+        pinctrl-1 = <&disp0_reset_n_suspend>, <&mdp_vsync>;
+
+        port {
+            panel0_in: endpoint {
+                remote-endpoint = <&mdss_dsi0_out>;
+            };
+        };
+    };
+...
