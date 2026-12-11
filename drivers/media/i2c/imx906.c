@@ -164,17 +164,6 @@ static int imx906_read_reg16(struct imx906 *s, u16 reg, u16 *val)
 	return 0;
 }
 
-static int imx906_read_reg8(struct imx906 *s, u16 reg, u8 *val)
-{
-	u8 addr[2] = { reg >> 8, reg & 0xff };
-	struct i2c_msg msgs[2] = {
-		{ .addr = s->client->addr, .flags = 0, .len = 2, .buf = addr },
-		{ .addr = s->client->addr, .flags = I2C_M_RD, .len = 1, .buf = val },
-	};
-
-	return i2c_transfer(s->client->adapter, msgs, 2) == 2 ? 0 : -EIO;
-}
-
 /* ---- power ---- */
 
 static int imx906_power_on(struct imx906 *s)
