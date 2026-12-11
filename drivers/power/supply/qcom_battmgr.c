@@ -5582,6 +5582,7 @@ static void qcom_battmgr_oneplus_policy_worker(struct work_struct *work)
 	enum qcom_battmgr_oneplus_policy_stop_reason reason;
 	int source_restore_rc;
 	int cp_cleanup_rc = -ECANCELED;
+	int cleanup_ret;
 	int cp_run_rc = -ECANCELED;
 	int ramp_rc;
 	int ret = 0;
@@ -5697,7 +5698,9 @@ cleanup_cp:
 	if (cp_psy) {
 		cp_cleanup_rc = qcom_battmgr_oneplus_set_cp_prepared(cp_psy,
 			false);
-		qcom_battmgr_oneplus_set_cp_start_target(cp_psy, 0);
+		cleanup_ret = qcom_battmgr_oneplus_set_cp_start_target(cp_psy, 0);
+		if (!cp_cleanup_rc)
+			cp_cleanup_rc = cleanup_ret;
 		power_supply_put(cp_psy);
 		cp_psy = NULL;
 		if (!ret && cp_cleanup_rc)
