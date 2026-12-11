@@ -107,7 +107,7 @@ struct imx906 {
 static s64 imx906_link_freq_menu[1] = { IMX906_LINK_FREQ_DEF };
 static unsigned long long imx906_link_freq = IMX906_LINK_FREQ_DEF;
 module_param_named(link_freq, imx906_link_freq, ullong, 0644);
-MODULE_PARM_DESC(link_freq, "MIPI link frequency in Hz (default 600 MHz)");
+MODULE_PARM_DESC(link_freq, "MIPI link frequency in Hz (default 2490 MHz)");
 
 static const struct imx906_mode imx906_modes[] = {
 	{
