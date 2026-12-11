@@ -168,7 +168,7 @@ patternProperties:
 
   "^haptics@[0-9a-f]+$":
     type: object
-    $ref: /schemas/input/qcom,spmi-haptics.yaml#
+    $ref: /schemas/input/qcom,hv-haptics.yaml#
 
   "^led-controller@[0-9a-f]+$":
     type: object
