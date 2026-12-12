@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/asahi-kasei,ak7316.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Asahi Kasei AK7316 VCM Actuator
+
+maintainers:
+  - DianKuang <diankuang114514@gmail.com>
+
+description: |
+  The AK7316 is a voice coil motor (VCM) driver IC for the optical image
+  stabilization (OIS) of a camera module.  The same part is also sold as
+  the DW9827C by Dongwoon Anatech, which is why both compatible strings
+  are supported.
+
+  The actuator is connected to the camera subsystem over the CCI I2C bus
+  and registers a focus control with the V4L2 subdevice API.
+
+properties:
+  compatible:
+    enum:
+      - asahi-kasei,ak7316
+      - dongwoon,dw9827c
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+    description: |
+      Clock of the actuator.  The driver acquires it as an optional clock.
+
+  clock-names:
+    const: mclk
+
+  vio-supply:
+    description: |
+      Regulator for the I/O rail of the actuator.
+
+  vaf-supply:
+    description: |
+      Regulator for the actuator (VAF) rail.
+
+required:
+  - compatible
+  - reg
+  - vio-supply
+  - vaf-supply
+
+additionalProperties: false
