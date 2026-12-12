@@ -17,12 +17,14 @@
 #include <linux/gunyah_rsc_mgr.h>
 #include <linux/platform_device.h>
 #include <linux/miscdevice.h>
+#include <linux/seq_file.h>
 #include <linux/suspend.h>
 
 #include <asm/gunyah.h>
 
 #include "rsc_mgr.h"
 #include "vm_mgr.h"
+#include "vm_mgr_trace.h"
 
 #define RM_RPC_API_VERSION_MASK		GENMASK(3, 0)
 #define RM_RPC_HEADER_WORDS_MASK	GENMASK(7, 4)
@@ -38,6 +40,15 @@
 #define RM_RPC_TYPE_MASK		GENMASK(1, 0)
 
 #define GH_RM_MAX_NUM_FRAGMENTS		62
+
+/*
+ * Upper bound on how long a single RPC may sit waiting for the resource
+ * manager.  Requests are tiny (a few hundred bytes) and the RM normally
+ * answers within a few milliseconds; 5 s leaves plenty of headroom while
+ * still turning a lost reply into a recoverable error instead of a task
+ * stuck in D state.
+ */
+#define GH_RM_CALL_TIMEOUT_MS		5000
 #define RM_RPC_FRAGMENTS_MASK		GENMASK(7, 2)
 
 
@@ -117,7 +128,13 @@ enum gh_rm_error {
  * @num_fragments: total number of fragments expected to be received.
  * @fragments_received: fragments received so far.
  * @reply: Fields used for request/reply sequences
+ *            - reply.ret: Linux return code, error processing the connection
+ *            - reply.seq: Sequence ID for the main message.
+ *            - reply.rm_error: For request/reply sequences with standard replies
+ *            - reply.seq_done: Signals caller that the RM reply has been received
  * @notification: Fields used for notifiations
+ *            - notification.rm: Pointer to the RM that launched the connection
+ *            - notification.work: Triggered when all fragments are received
  */
 struct gh_rm_connection {
 	void *payload;
@@ -129,12 +146,6 @@ struct gh_rm_connection {
 	u8 fragments_received;
 
 	union {
-		/**
-		 * @ret: Linux return code, there was an error processing connection
-		 * @seq: Sequence ID for the main message.
-		 * @rm_error: For request/reply sequences with standard replies
-		 * @seq_done: Signals caller that the RM reply has been received
-		 */
 		struct {
 			int ret;
 			u16 seq;
@@ -142,15 +153,42 @@ struct gh_rm_connection {
 			struct completion seq_done;
 		} reply;
 
-		/**
-		 * @rm: Pointer to the RM that launched the connection
-		 * @work: Triggered when all fragments of a notification received
-		 */
 		struct {
 			struct gh_rm *rm;
 			struct work_struct work;
 		} notification;
 	};
+};
+
+/*
+ * RPC accounting.  Message IDs are 0x5X0000NN; the low byte is plenty to tell
+ * the calls this driver issues apart, and keeps the table small.
+ */
+#define GH_RM_STATS_BUCKETS	16
+
+struct gh_rm_stats {
+	u32 message_id;
+	u64 count;
+	u64 errors;
+	u64 total_ns;
+	u64 max_ns;
+	u64 last_ns;
+};
+
+/*
+ * Notifications are asynchronous: they are queued from the RX callback and
+ * dispatched on an ordered workqueue.  Tracking the two halves separately
+ * shows whether a slow guest is waiting on the RM or on our own queue.
+ */
+struct gh_rm_notif_stats {
+	u64 received;
+	u64 dropped_malformed;
+	u64 queued;
+	u64 queue_failed;
+	u64 dispatched;
+	u64 total_ns;
+	u64 max_ns;
+	u64 last_ns;
 };
 
 /**
@@ -166,9 +204,16 @@ struct gh_rm_connection {
  * @next_seq: next ID to allocate (for xa_alloc_cyclic)
  * @cache: cache for allocating Tx messages
  * @send_lock: synchronization to allow only one request to be sent at a time
+ * @notif_wq: ordered workqueue used to deliver notifications
  * @nh: notifier chain for clients interested in RM notification messages
  * @miscdev: /dev/gunyah
  * @irq_domain: Domain to translate Gunyah hwirqs to Linux irqs
+ * @pm_nb: Hibernation notifier
+ * @pm_registered: Whether @pm_nb is currently registered
+ * @adev: auxiliary device representing the RM
+ * @stats_lock: Protects @stats and @notif_stats
+ * @stats: Per-message RPC accounting, indexed by message-id low bits
+ * @notif_stats: Notification queue/dispatch accounting
  */
 struct gh_rm {
 	struct device *dev;
@@ -184,6 +229,7 @@ struct gh_rm {
 
 	struct kmem_cache *cache;
 	struct mutex send_lock;
+	struct workqueue_struct *notif_wq;
 	struct blocking_notifier_head nh;
 
 	struct auxiliary_device adev;
@@ -191,6 +237,11 @@ struct gh_rm {
 	struct irq_domain *irq_domain;
 
 	struct notifier_block pm_nb;
+	bool pm_registered;
+
+	spinlock_t stats_lock;
+	struct gh_rm_stats stats[GH_RM_STATS_BUCKETS];
+	struct gh_rm_notif_stats notif_stats;
 };
 
 /**
@@ -358,7 +409,9 @@ struct gh_resource *gh_rm_alloc_resource(struct gh_rm *rm, struct gh_rm_hyp_reso
 
 void gh_rm_free_resource(struct gh_resource *ghrsc)
 {
-	irq_dispose_mapping(ghrsc->irq);
+	/* irq == IRQ_NOTCONNECTED means no mapping was ever created for it */
+	if (ghrsc->irq != IRQ_NOTCONNECTED)
+		irq_dispose_mapping(ghrsc->irq);
 	kfree(ghrsc);
 }
 
@@ -385,7 +438,16 @@ static int gh_rm_init_connection_payload(struct gh_rm_connection *connection, vo
 
 	max_buf_size = payload_size + (connection->num_fragments * GH_RM_MAX_MSG_SIZE);
 
-	connection->payload = kzalloc(max_buf_size, GFP_KERNEL);
+	/*
+	 * When the message has no continuation fragments the allocation is
+	 * exactly the payload size and is fully overwritten below.  If
+	 * fragments follow, keep the tail zeroed because notification
+	 * payloads are handed to clients without a length.
+	 */
+	if (connection->num_fragments)
+		connection->payload = kzalloc(max_buf_size, GFP_KERNEL);
+	else
+		connection->payload = kmalloc(max_buf_size, GFP_KERNEL);
 	if (!connection->payload)
 		return -ENOMEM;
 
@@ -402,6 +464,11 @@ static void gh_rm_abort_connection(struct gh_rm *rm)
 		complete(&rm->active_rx_connection->reply.seq_done);
 		break;
 	case RM_RPC_TYPE_NOTIF:
+		/*
+		 * gh_rm_process_notif() took a reference on the device and the
+		 * notification will never be queued, so drop it here.
+		 */
+		put_device(rm->active_rx_connection->notification.rm->dev);
 		fallthrough;
 	default:
 		kfree(rm->active_rx_connection->payload);
@@ -411,13 +478,69 @@ static void gh_rm_abort_connection(struct gh_rm *rm)
 	rm->active_rx_connection = NULL;
 }
 
+/*
+ * Notifications are delivered to the notifier chain as a bare pointer, so the
+ * handlers cannot tell how many bytes they may read.  Validate the payload
+ * against the minimum size each known message ID carries before handing it
+ * out; a longer payload is accepted because firmware may append data that the
+ * kernel does not consume yet.
+ */
+static bool gh_rm_notif_payload_valid(u32 msg_id, const void *payload, size_t size)
+{
+	const struct gh_rm_vm_exited_payload *exited = payload;
+	u32 reason_size;
+
+	switch (msg_id) {
+	case GH_RM_NOTIFICATION_VM_STATUS:
+		return size >= sizeof(struct gh_rm_vm_status_payload);
+	case GH_RM_NOTIFICATION_VM_EXITED:
+		if (size < sizeof(*exited))
+			return false;
+
+		reason_size = min_t(u32, le32_to_cpu(exited->exit_reason_size),
+				    GH_VM_MAX_EXIT_REASON_SIZE);
+		return size - sizeof(*exited) >= reason_size;
+	default:
+		return true;
+	}
+}
+
+static void gh_rm_notif_stat_inc(struct gh_rm *rm, u64 *counter)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rm->stats_lock, flags);
+	(*counter)++;
+	spin_unlock_irqrestore(&rm->stats_lock, flags);
+}
+
 static void gh_rm_notif_work(struct work_struct *work)
 {
 	struct gh_rm_connection *connection = container_of(work, struct gh_rm_connection,
 								notification.work);
 	struct gh_rm *rm = connection->notification.rm;
+	u32 msg_id = le32_to_cpu(connection->msg_id);
+	u64 start_ns = ktime_get_ns();
+	unsigned long flags;
+	u64 elapsed;
 
-	blocking_notifier_call_chain(&rm->nh, le32_to_cpu(connection->msg_id), connection->payload);
+	if (gh_rm_notif_payload_valid(msg_id, connection->payload, connection->size)) {
+		blocking_notifier_call_chain(&rm->nh, msg_id, connection->payload);
+	} else {
+		dev_warn_ratelimited(rm->dev,
+				     "Dropping malformed notification 0x%08x of %zu bytes\n",
+				     msg_id, connection->size);
+		gh_rm_notif_stat_inc(rm, &rm->notif_stats.dropped_malformed);
+	}
+
+	elapsed = ktime_get_ns() - start_ns;
+	spin_lock_irqsave(&rm->stats_lock, flags);
+	rm->notif_stats.dispatched++;
+	rm->notif_stats.total_ns += elapsed;
+	rm->notif_stats.last_ns = elapsed;
+	if (elapsed > rm->notif_stats.max_ns)
+		rm->notif_stats.max_ns = elapsed;
+	spin_unlock_irqrestore(&rm->stats_lock, flags);
 
 	put_device(rm->dev);
 	kfree(connection->payload);
@@ -439,6 +562,8 @@ static void gh_rm_process_notif(struct gh_rm *rm, void *msg, size_t msg_size)
 
 	connection->type = RM_RPC_TYPE_NOTIF;
 	connection->msg_id = hdr->msg_id;
+
+	gh_rm_notif_stat_inc(rm, &rm->notif_stats.received);
 
 	get_device(rm->dev);
 	connection->notification.rm = rm;
@@ -518,7 +643,20 @@ static void gh_rm_try_complete_connection(struct gh_rm *rm)
 		complete(&connection->reply.seq_done);
 		break;
 	case RM_RPC_TYPE_NOTIF:
-		schedule_work(&connection->notification.work);
+		/*
+		 * Use a single ordered workqueue so notifications are handled
+		 * in the order the resource manager sent them.  Running them on
+		 * the system workqueue could let a later notification (e.g. a
+		 * VM_EXITED) overtake an earlier one (e.g. VM_STATUS).
+		 */
+		if (!queue_work(rm->notif_wq, &connection->notification.work)) {
+			gh_rm_notif_stat_inc(rm, &rm->notif_stats.queue_failed);
+			put_device(rm->dev);
+			kfree(connection->payload);
+			kfree(connection);
+		} else {
+			gh_rm_notif_stat_inc(rm, &rm->notif_stats.queued);
+		}
 		break;
 	default:
 		dev_err_ratelimited(rm->dev, "Invalid message type (%u) received\n",
@@ -590,7 +728,6 @@ static int gh_rm_send_request(struct gh_rm *rm, u32 message_id,
 	if (req_buf_size > GH_RM_MAX_NUM_FRAGMENTS * GH_RM_MAX_MSG_SIZE) {
 		dev_warn(rm->dev, "Limit (%lu bytes) exceeded for the maximum message size: %lu\n",
 			GH_RM_MAX_NUM_FRAGMENTS * GH_RM_MAX_MSG_SIZE, req_buf_size);
-		dump_stack();
 		return -E2BIG;
 	}
 
@@ -604,7 +741,8 @@ static int gh_rm_send_request(struct gh_rm *rm, u32 message_id,
 	hdr_template.msg_id = cpu_to_le32(message_id);
 
 	do {
-		msg = kmem_cache_zalloc(rm->cache, GFP_KERNEL);
+		/* Header and payload are fully initialized below. */
+		msg = kmem_cache_alloc(rm->cache, GFP_KERNEL);
 		if (!msg) {
 			ret = -ENOMEM;
 			goto out;
@@ -646,7 +784,7 @@ out:
 
 /**
  * gh_rm_call: Achieve request-response type communication with RPC
- * @rm: Pointer to Gunyah resource manager internal data
+ * @_rm: Pointer to Gunyah resource manager internal data
  * @message_id: The RM RPC message-id
  * @req_buf: Request buffer that contains the payload
  * @req_buf_size: Total size of the payload
@@ -664,11 +802,31 @@ out:
  * Context: Process context. Will sleep waiting for reply.
  * Return: 0 on success. <0 if error.
  */
+static void gh_rm_stats_account(struct gh_rm *rm, u32 message_id, u64 elapsed_ns,
+				int ret){
+	struct gh_rm_stats *bucket = &rm->stats[message_id & (GH_RM_STATS_BUCKETS - 1)];
+	unsigned long flags;
+
+	spin_lock_irqsave(&rm->stats_lock, flags);
+	/* A bucket is only ever reused by a message with the same low bits. */
+	if (!bucket->count)
+		bucket->message_id = message_id;
+	bucket->count++;
+	if (ret)
+		bucket->errors++;
+	bucket->total_ns += elapsed_ns;
+	bucket->last_ns = elapsed_ns;
+	if (elapsed_ns > bucket->max_ns)
+		bucket->max_ns = elapsed_ns;
+	spin_unlock_irqrestore(&rm->stats_lock, flags);
+}
+
 int gh_rm_call(void *_rm, u32 message_id, const void *req_buf, size_t req_buf_size,
 		void **resp_buf, size_t *resp_buf_size)
 {
 	struct gh_rm *rm = _rm;
 	struct gh_rm_connection *connection;
+	u64 start_ns, elapsed_ns;
 	u32 seq_id;
 	int ret;
 
@@ -695,20 +853,40 @@ int gh_rm_call(void *_rm, u32 message_id, const void *req_buf, size_t req_buf_si
 
 	/* Send the request to the Resource Manager */
 	mutex_lock(&rm->send_lock);
+	start_ns = ktime_get_ns();
 	ret = gh_rm_send_request(rm, message_id, req_buf, req_buf_size, connection);
 	if (ret < 0)
 		goto out;
 
-	/* Wait for response. Uninterruptible because rollback based on what RM did to VM
-	 * requires us to know how RM handled the call.
+	/*
+	 * Wait for response.  This used to be an unconditional
+	 * wait_for_completion(): if the RM never answers (or the reply is lost
+	 * because a later fragment got misrouted) the calling task blocks in D
+	 * state forever, and because every caller holds rm->send_lock no other
+	 * RPC can make progress either.  Userspace then cannot even kill the
+	 * crosvm process.  Bound the wait instead; callers already handle an
+	 * error return by rolling back.
 	 */
-	wait_for_completion(&connection->reply.seq_done);
+	if (!wait_for_completion_timeout(&connection->reply.seq_done,
+					 msecs_to_jiffies(GH_RM_CALL_TIMEOUT_MS))) {
+		dev_warn(rm->dev, "RM did not reply to message %08x within %u ms\n",
+			 message_id, GH_RM_CALL_TIMEOUT_MS);
+		/*
+		 * The connection may still be the one RM is filling fragments
+		 * into; drop it so a late reply does not write into memory we
+		 * are about to free.
+		 */
+		if (rm->active_rx_connection == connection)
+			gh_rm_abort_connection(rm);
+		ret = -ETIMEDOUT;
+		kfree(connection->payload);
+		goto out;
+	}
 
 	/* Check for internal (kernel) error waiting for the response */
 	if (connection->reply.ret) {
 		ret = connection->reply.ret;
-		if (ret != -ENOMEM)
-			kfree(connection->payload);
+		kfree(connection->payload);
 		goto out;
 	}
 
@@ -736,11 +914,59 @@ int gh_rm_call(void *_rm, u32 message_id, const void *req_buf, size_t req_buf_si
 out:
 	mutex_unlock(&rm->send_lock);
 	xa_erase(&rm->call_xarray, connection->reply.seq);
+	elapsed_ns = ktime_get_ns() - start_ns;
+	gh_rm_stats_account(rm, message_id, elapsed_ns, ret);
+	trace_gh_rm_call(message_id, ret, elapsed_ns);
 free:
 	kfree(connection);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(gh_rm_call);
+
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+void gh_rm_stats_dump(struct gh_rm *rm, struct seq_file *s)
+{
+	struct gh_rm_notif_stats notif;
+	unsigned long flags;
+	int i;
+
+	seq_puts(s, "RPC (synchronous request/reply):\n");
+	seq_puts(s, "  message     count  errors  avg_us  max_us  last_us\n");
+	spin_lock_irqsave(&rm->stats_lock, flags);
+	for (i = 0; i < GH_RM_STATS_BUCKETS; i++) {
+		const struct gh_rm_stats *b = &rm->stats[i];
+		u64 avg_us;
+
+		if (!b->count)
+			continue;
+
+		avg_us = div_u64(b->total_ns, b->count) / NSEC_PER_USEC;
+		seq_printf(s, "  %#010x %6llu %7llu %7llu %7llu %7llu\n",
+			   b->message_id, b->count, b->errors, avg_us,
+			   div_u64(b->max_ns, NSEC_PER_USEC),
+			   div_u64(b->last_ns, NSEC_PER_USEC));
+	}
+	notif = rm->notif_stats;
+	spin_unlock_irqrestore(&rm->stats_lock, flags);
+
+	seq_puts(s, "\nNotifications (asynchronous, ordered workqueue):\n");
+	seq_printf(s, "  received:          %llu\n", notif.received);
+	seq_printf(s, "  queued:            %llu\n", notif.queued);
+	seq_printf(s, "  queue failures:    %llu\n", notif.queue_failed);
+	seq_printf(s, "  dispatched:        %llu\n", notif.dispatched);
+	seq_printf(s, "  malformed dropped: %llu\n", notif.dropped_malformed);
+	if (notif.dispatched) {
+		seq_printf(s, "  dispatch avg/max:  %llu/%llu us\n",
+			   div_u64(notif.total_ns, notif.dispatched) / NSEC_PER_USEC,
+			   div_u64(notif.max_ns, NSEC_PER_USEC));
+		seq_printf(s, "  dispatch last:     %llu us\n",
+			   div_u64(notif.last_ns, NSEC_PER_USEC));
+	}
+	if (notif.received != notif.dispatched + notif.dropped_malformed)
+		seq_printf(s, "  in flight:         %llu\n",
+			   notif.received - notif.dispatched - notif.dropped_malformed);
+}
+#endif
 
 
 int gh_rm_notifier_register(void *_rm, struct notifier_block *nb)
@@ -942,6 +1168,7 @@ static int gh_rm_hibernation_restore(struct notifier_block *nb,
 			goto err;
 
 		memunmap(info_area);
+		info_area = NULL;
 		break;
 	default:
 		return NOTIFY_DONE;
@@ -951,6 +1178,7 @@ static int gh_rm_hibernation_restore(struct notifier_block *nb,
 
 err:
 	memunmap(info_area);
+	info_area = NULL;
 	return NOTIFY_BAD;
 }
 
@@ -975,18 +1203,8 @@ static int gh_rm_drv_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, rm);
 	rm->dev = &pdev->dev;
 
-	ret = gh_hypercall_addrspace_find_info_area(&info_ipa, &info_size);
-	if (!gh_error_remap(ret)) {
-		/* Addrspace info area is supported by Gunyah Hypervisor */
-		rm->pm_nb.notifier_call = gh_rm_hibernation_restore;
-		ret = register_pm_notifier(&rm->pm_nb);
-		if (ret)
-			dev_err(&pdev->dev, "Failed to register pm notifier\n");
-	} else {
-		dev_info(rm->dev, "Addrspace info area is not supported\n");
-	}
-
 	mutex_init(&rm->send_lock);
+	spin_lock_init(&rm->stats_lock);
 	BLOCKING_INIT_NOTIFIER_HEAD(&rm->nh);
 	xa_init_flags(&rm->call_xarray, XA_FLAGS_ALLOC);
 	rm->cache = kmem_cache_create("gh_rm", struct_size(msg, data, GH_MSGQ_MAX_MSG_SIZE), 0,
@@ -994,13 +1212,32 @@ static int gh_rm_drv_probe(struct platform_device *pdev)
 	if (!rm->cache)
 		return -ENOMEM;
 
+	/*
+	 * Notifications are serialized through their own ordered workqueue so
+	 * that they are processed in the order the RM sent them.
+	 */
+	rm->notif_wq = alloc_ordered_workqueue("gh_rm_notif", WQ_MEM_RECLAIM);
+	if (!rm->notif_wq) {
+		ret = -ENOMEM;
+		goto err_cache;
+	}
+
+	/*
+	 * The VM release path queues work that talks to this same resource
+	 * manager. Set its workqueue up here so it exists before any VM can be
+	 * created, and tear it down after the last one is gone.
+	 */
+	ret = gh_vm_free_wq_setup();
+	if (ret)
+		goto err_wq;
+
 	ret = gh_msgq_platform_probe_direction(pdev, true, &rm->tx_ghrsc);
 	if (ret)
-		goto err_cache;
+		goto err_wq;
 
 	ret = gh_msgq_platform_probe_direction(pdev, false, &rm->rx_ghrsc);
 	if (ret)
-		goto err_cache;
+		goto err_wq;
 
 	rm->msgq_client.dev = &pdev->dev;
 	rm->msgq_client.tx_block = true;
@@ -1009,7 +1246,7 @@ static int gh_rm_drv_probe(struct platform_device *pdev)
 
 	ret = gh_msgq_init(&pdev->dev, &rm->msgq, &rm->msgq_client, &rm->tx_ghrsc, &rm->rx_ghrsc);
 	if (ret)
-		goto err_cache;
+		goto err_wq;
 
 	parent_irq_node = of_irq_find_parent(pdev->dev.of_node);
 	if (!parent_irq_node) {
@@ -1050,6 +1287,25 @@ static int gh_rm_drv_probe(struct platform_device *pdev)
 		goto err_misc_device;
 	}
 
+	/*
+	 * Register the hibernation notifier last: at this point every piece of
+	 * state it may touch (msgq, irq domain, cache) has been initialized,
+	 * so a failure anywhere above cannot leave a notifier pointing at a
+	 * partially set up RM.
+	 */
+	ret = gh_hypercall_addrspace_find_info_area(&info_ipa, &info_size);
+	if (!gh_error_remap(ret)) {
+		/* Addrspace info area is supported by Gunyah Hypervisor */
+		rm->pm_nb.notifier_call = gh_rm_hibernation_restore;
+		ret = register_pm_notifier(&rm->pm_nb);
+		if (ret)
+			dev_err(&pdev->dev, "Failed to register pm notifier\n");
+		else
+			rm->pm_registered = true;
+	} else {
+		dev_info(rm->dev, "Addrspace info area is not supported\n");
+	}
+
 	return 0;
 
 err_misc_device:
@@ -1058,9 +1314,11 @@ err_irq_domain:
 	irq_domain_remove(rm->irq_domain);
 err_msgq:
 	gh_msgq_remove(&rm->msgq);
+err_wq:
+	gh_vm_free_wq_teardown();
+	destroy_workqueue(rm->notif_wq);
 err_cache:
 	kmem_cache_destroy(rm->cache);
-	unregister_pm_notifier(&rm->pm_nb);
 	return ret;
 }
 
@@ -1068,11 +1326,15 @@ static void gh_rm_drv_remove(struct platform_device *pdev)
 {
 	struct gh_rm *rm = platform_get_drvdata(pdev);
 
+	if (rm->pm_registered)
+		unregister_pm_notifier(&rm->pm_nb);
 	auxiliary_device_delete(&rm->adev);
 	auxiliary_device_uninit(&rm->adev);
 	misc_deregister(&rm->miscdev);
 	irq_domain_remove(rm->irq_domain);
 	gh_msgq_remove(&rm->msgq);
+	gh_vm_free_wq_teardown();
+	destroy_workqueue(rm->notif_wq);
 	kmem_cache_destroy(rm->cache);
 }
 

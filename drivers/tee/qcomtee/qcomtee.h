@@ -7,6 +7,7 @@
 #define QCOMTEE_H
 
 #include <linux/kobject.h>
+#include <linux/miscdevice.h>
 #include <linux/tee_core.h>
 
 #include "qcomtee_msg.h"
@@ -29,6 +30,7 @@
  * @qtee_version: QTEE version.
  */
 struct qcomtee {
+	struct device *dev;
 	struct tee_device *teedev;
 	struct tee_shm_pool *pool;
 	struct tee_context *ctx;
@@ -37,7 +39,19 @@ struct qcomtee {
 	struct xarray xa_local_objects;
 	u32 xa_last_id;
 	u32 qtee_version;
+	/* Loaded QSEEComCompat app controllers/regions, if any. */
+	struct qcomtee_object *fp_spi_ctl;
+	struct qcomtee_object *fp_jv_region;
+	struct qcomtee_object *fp_ctl;
+	struct qcomtee_object *fp_km64_ctl;
+	struct miscdevice fp_misc;
+	bool fp_misc_ok;
+	bool removing;
 };
+
+int qcomtee_fp_load(struct qcomtee *qtee);
+int qcomtee_fp_init(struct qcomtee *qtee);
+void qcomtee_fp_exit(struct qcomtee *qtee);
 
 void qcomtee_fetch_async_reqs(struct qcomtee_object_invoke_ctx *oic);
 struct qcomtee_object *qcomtee_idx_erase(struct qcomtee_object_invoke_ctx *oic,
@@ -162,6 +176,13 @@ int is_qcomtee_memobj_object(struct qcomtee_object *object);
 int qcomtee_memobj_param_to_object(struct qcomtee_object **object,
 				   struct tee_param *param,
 				   struct tee_context *ctx);
+
+struct qcom_tzmem_pool;
+int qcomtee_memobj_tzmem_init(struct qcomtee_object **object,
+			      struct qcom_tzmem_pool *pool,
+			      void *base, void *aligned, size_t size);
+int qcomtee_memobj_shm_init(struct qcomtee_object **object,
+			    struct tee_shm *shm);
 
 /* Reverse what qcomtee_memobj_param_to_object() does. */
 int qcomtee_memobj_param_from_object(struct tee_param *param,

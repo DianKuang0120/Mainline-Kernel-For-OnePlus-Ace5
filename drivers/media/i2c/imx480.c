@@ -68,7 +68,7 @@
 #define IMX480_TEST_PATTERN_GRAY_COLOR_BARS	3
 #define IMX480_TEST_PATTERN_PN9			4
 
-/* default link frequency and external clock */
+/* Only the captured 1459.2 Mbps/lane D-PHY link is supported. */
 #define IMX480_LINK_FREQ_DEFAULT		729600000LL
 #define IMX480_EXT_CLK				19200000
 #define IMX480_LINK_FREQ_INDEX			0
@@ -80,16 +80,6 @@
 #define IMX480_PIXEL_ARRAY_TOP			8
 #define IMX480_PIXEL_ARRAY_WIDTH		4656
 #define IMX480_PIXEL_ARRAY_HEIGHT		3496
-
-#define IMX480_REG_EXCK_FREQ			CCI_REG16(0x0136)
-#define IMX480_EXCK_FREQ(n)			((n) * 256)	/* n in MHz */
-
-#define IMX480_REG_CSI_DATA_FORMAT		CCI_REG16(0x0112)
-#define IMX480_CSI_DATA_FORMAT_RAW10		0x0a0a
-
-#define IMX480_REG_CSI_LANE_MODE		CCI_REG8(0x0114)
-#define IMX480_CSI_2_LANE_MODE			1
-#define IMX480_CSI_4_LANE_MODE			3
 
 #define IMX480_REG_X_ADD_STA			CCI_REG16(0x0344)
 #define IMX480_REG_Y_ADD_STA			CCI_REG16(0x0346)
@@ -126,6 +116,8 @@ struct imx480_mode {
 	/* H-timing */
 	u32 llp;
 
+	u64 link_freq;
+
 	u32 link_freq_index;
 
 	const struct cci_reg_sequence *default_mode_regs;
@@ -138,15 +130,24 @@ struct imx480 {
 
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *pixel_rate;
+	struct v4l2_ctrl *link_freq;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *vflip;
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *exposure;
 
+	/* Link frequency negotiated from the endpoint's link-frequencies. */
+	u64 link_freq_hz;
+
+	/* Set while init_state() runs, before the subdev state exists. */
+	bool initialising;
+
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx480_supply_name)];
 	struct clk *img_clk;
+
+	const struct imx480_mode *mode;
 
 	struct device *dev;
 	struct regmap *regmap;
@@ -212,6 +213,10 @@ static const struct cci_reg_sequence imx480_global_regs[] = {
 };
 
 static const struct cci_reg_sequence mode_1928x1088_regs[] = {
+	{ CCI_REG8(0x0112), 0x0a },
+	{ CCI_REG8(0x0113), 0x0a },
+	{ CCI_REG8(0x0114), 0x03 },	/* 4-lane MIPI */
+	{ CCI_REG8(0x0115), 0x30 },	/* vendor mode value read back */
 	{ IMX480_REG_X_ADD_STA, 8 },
 	{ IMX480_REG_Y_ADD_STA, 408 },
 	{ IMX480_REG_X_ADD_END, 4647 },
@@ -276,14 +281,15 @@ static const struct cci_reg_sequence mode_2304x1728_regs[] = {
 	{ CCI_REG16(0x040e), 0x06c0 },
 	{ CCI_REG16(0x034c), 0x0900 },	/* output width 2304 */
 	{ CCI_REG16(0x034e), 0x06c0 },	/* output height 1728 */
-	{ CCI_REG16(0x0301), 0x0600 },
-	{ CCI_REG16(0x0303), 0x0200 },
-	{ CCI_REG16(0x0305), 0x0301 },
-	{ CCI_REG16(0x0307), 0x0f00 },
-	{ CCI_REG16(0x030b), 0x0100 },
-	{ CCI_REG16(0x030d), 0x0601 },
-	{ CCI_REG16(0x030f), 0xc801 },
-	{ CCI_REG16(0x0310), 0x0100 },
+	{ CCI_REG8(0x0301), 0x06 },
+	{ CCI_REG8(0x0303), 0x02 },
+	{ CCI_REG8(0x0305), 0x02 },
+	{ CCI_REG8(0x0307), 0x79 },
+	{ CCI_REG8(0x030b), 0x01 },
+	{ CCI_REG8(0x030d), 0x02 },
+	{ CCI_REG8(0x030e), 0x00 },
+	{ CCI_REG8(0x030f), 0x53 },
+	{ CCI_REG8(0x0310), 0x01 },
 	{ CCI_REG8(0x3f78), 0x01 },
 	{ CCI_REG8(0x3f79), 0x31 },
 	{ CCI_REG8(0x3ffe), 0x00 },
@@ -328,6 +334,7 @@ static const struct imx480_mode imx480_modes[] = {
 		.fll_def = 1308,
 		.fll_min = 1308,
 		.llp = 2328,
+		.link_freq = IMX480_LINK_FREQ_DEFAULT,
 		.link_freq_index = IMX480_LINK_FREQ_INDEX,
 		.default_mode_regs = mode_1928x1088_regs,
 		.default_mode_regs_length = ARRAY_SIZE(mode_1928x1088_regs),
@@ -338,11 +345,20 @@ static const struct imx480_mode imx480_modes[] = {
 		.fll_def = 0x1d66,
 		.fll_min = 0x1d66,
 		.llp = 0x0a00,
+		.link_freq = IMX480_LINK_FREQ_DEFAULT,
 		.link_freq_index = IMX480_LINK_FREQ_INDEX,
 		.default_mode_regs = mode_2304x1728_regs,
 		.default_mode_regs_length = ARRAY_SIZE(mode_2304x1728_regs),
 	},
 };
+
+/* All enumerated modes use the endpoint's supported 729.6 MHz link. */
+static const struct imx480_mode *
+imx480_find_mode(u32 width, u32 height)
+{
+	return v4l2_find_nearest_size(imx480_modes, ARRAY_SIZE(imx480_modes),
+				      width, height, width, height);
+}
 
 static int imx480_get_regulators(struct device *dev, struct imx480 *sensor)
 {
@@ -358,14 +374,22 @@ static int imx480_set_ctrl(struct v4l2_ctrl *ctrl)
 	struct imx480 *sensor = container_of_const(ctrl->handler,
 						   struct imx480,
 						   ctrl_handler);
-	struct v4l2_subdev_state *state =
-			v4l2_subdev_get_locked_active_state(&sensor->sd);
-	const struct v4l2_mbus_framefmt *format =
-			v4l2_subdev_state_get_format(state, 0);
+	struct v4l2_subdev_state *state;
+	const struct v4l2_mbus_framefmt *format;
 	s64 exposure_max;
 	int ret = 0;
 
 	if (ctrl->id == V4L2_CID_VBLANK) {
+		/*
+		 * set_fmt() runs from init_state() (before the subdev state
+		 * exists) and modifies the vblank range, which lands here.
+		 */
+		if (sensor->initialising)
+			return 0;
+		state = v4l2_subdev_get_locked_active_state(&sensor->sd);
+		if (!state)
+			return 0;
+		format = v4l2_subdev_state_get_format(state, 0);
 		exposure_max =
 			format->height + ctrl->val - IMX480_EXPOSURE_MARGIN;
 		ret = __v4l2_ctrl_modify_range(sensor->exposure,
@@ -375,6 +399,20 @@ static int imx480_set_ctrl(struct v4l2_ctrl *ctrl)
 					       exposure_max);
 		if (ret)
 			return ret;
+	}
+
+	/*
+	 * Read-only / driver-managed controls (pixel rate, link frequency,
+	 * hblank) are replayed by v4l2_ctrl_handler_setup() but have nothing
+	 * to program; they must not fail the setup.
+	 */
+	switch (ctrl->id) {
+	case V4L2_CID_PIXEL_RATE:
+	case V4L2_CID_LINK_FREQ:
+	case V4L2_CID_HBLANK:
+		return 0;
+	default:
+		break;
 	}
 
 	/* V4L2 controls values will be applied only when power is already up */
@@ -396,6 +434,8 @@ static int imx480_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_VBLANK:
 		/* Update FLL that meets expected vertical blanking */
+		state = v4l2_subdev_get_locked_active_state(&sensor->sd);
+		format = v4l2_subdev_state_get_format(state, 0);
 		ret = cci_write(sensor->regmap, IMX480_REG_FLL,
 				format->height + ctrl->val, NULL);
 		break;
@@ -409,7 +449,6 @@ static int imx480_set_ctrl(struct v4l2_ctrl *ctrl)
 				sensor->hflip->val | sensor->vflip->val << 1, NULL);
 		break;
 	default:
-		ret = -EINVAL;
 		dev_info(sensor->dev, "ctrl(id:0x%x,val:0x%x) is not handled",
 			 ctrl->id, ctrl->val);
 		break;
@@ -451,7 +490,10 @@ static int imx480_enum_frame_size(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *sd_state,
 				  struct v4l2_subdev_frame_size_enum *fse)
 {
-	if (fse->index >= ARRAY_SIZE(imx480_modes))
+	struct imx480 *sensor = to_imx480(sd);
+
+	if (fse->index >= ARRAY_SIZE(imx480_modes) ||
+	    fse->code != imx480_get_format_code(sensor))
 		return -EINVAL;
 
 	fse->min_width = imx480_modes[fse->index].width;
@@ -478,29 +520,36 @@ static int imx480_set_pad_format(struct v4l2_subdev *sd,
 {
 	struct imx480 *sensor = to_imx480(sd);
 	const struct imx480_mode *mode;
+	u32 width = fmt->format.width;
+	u32 height = fmt->format.height;
 	u64 pixel_rate;
 	int h_blank;
 	int ret;
 
-	mode = v4l2_find_nearest_size(imx480_modes,
-				      ARRAY_SIZE(imx480_modes),
-				      width, height,
-				      fmt->format.width, fmt->format.height);
+	/* Refused ACTIVE changes must leave the format and controls untouched. */
+	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+	    media_entity_is_streaming(&sensor->sd.entity))
+		return -EBUSY;
 
+	mode = imx480_find_mode(width, height);
 	imx480_update_pad_format(sensor, mode, fmt);
 
 	*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
 
+	/* The TRY state is duplicated from the active one; nothing to resize. */
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
 		return 0;
 
-	if (media_entity_is_streaming(&sensor->sd.entity))
-		return -EBUSY;
+	/* init_state() runs before the controls/subdev state are usable. */
+	if (sensor->initialising || !sensor->vblank || !sensor->hblank) {
+		sensor->mode = mode;
+		return 0;
+	}
 
-	pixel_rate = div_u64(IMX480_LINK_FREQ_DEFAULT * 2 * 4, 10);
+	/* Keep the vblank/hblank ranges in sync with the new mode. */
+	pixel_rate = div_u64(mode->link_freq * 2 * 4, 10);
 	ret = __v4l2_ctrl_modify_range(sensor->pixel_rate,
-				       V4L2_CID_PIXEL_RATE,
-				       pixel_rate, 1, pixel_rate);
+				       pixel_rate, pixel_rate, 1, pixel_rate);
 	if (ret)
 		return ret;
 
@@ -517,8 +566,14 @@ static int imx480_set_pad_format(struct v4l2_subdev *sd,
 	 * Currently hblank is not changeable.
 	 * So FPS control is done only by vblank.
 	 */
-	return __v4l2_ctrl_modify_range(sensor->hblank, h_blank,
-					h_blank, 1, h_blank);
+	ret = __v4l2_ctrl_modify_range(sensor->hblank, h_blank,
+				       h_blank, 1, h_blank);
+	if (ret)
+		return ret;
+
+	sensor->mode = mode;
+
+	return 0;
 }
 
 static int imx480_get_selection(struct v4l2_subdev *sd,
@@ -552,6 +607,7 @@ static int imx480_get_selection(struct v4l2_subdev *sd,
 static int imx480_init_state(struct v4l2_subdev *sd,
 			     struct v4l2_subdev_state *sd_state)
 {
+	struct imx480 *sensor = to_imx480(sd);
 	struct v4l2_subdev_format fmt = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 		.format = {
@@ -560,8 +616,19 @@ static int imx480_init_state(struct v4l2_subdev *sd,
 			.height = imx480_modes[0].height,
 		},
 	};
+	int ret;
 
-	return imx480_set_pad_format(sd, sd_state, &fmt);
+	/*
+	 * init_state() is called from v4l2_subdev_init_finalize() before the
+	 * subdev state is published.  Clamping the control ranges here would
+	 * reach imx480_set_ctrl(), which needs that state, so only fill in the
+	 * format and leave the ranges to the first real set_fmt() call.
+	 */
+	sensor->initialising = true;
+	ret = imx480_set_pad_format(sd, sd_state, &fmt);
+	sensor->initialising = false;
+
+	return ret;
 }
 
 static int imx480_identify_module(struct imx480 *sensor)
@@ -626,9 +693,14 @@ static int imx480_enable_stream(struct v4l2_subdev *sd,
 				u32 pad, u64 streams_mask)
 {
 	struct imx480 *sensor = to_imx480(sd);
-	const struct imx480_mode *mode;
-	struct v4l2_mbus_framefmt *fmt;
+	const struct imx480_mode *mode = sensor->mode;
+	const struct v4l2_mbus_framefmt *fmt;
 	int ret;
+
+	fmt = v4l2_subdev_state_get_format(state, 0);
+	if (fmt->width != mode->width || fmt->height != mode->height ||
+	    sensor->link_freq_hz != mode->link_freq)
+		return -EINVAL;
 
 	ret = pm_runtime_resume_and_get(sensor->dev);
 	if (ret)
@@ -636,7 +708,7 @@ static int imx480_enable_stream(struct v4l2_subdev *sd,
 
 	ret = imx480_identify_module(sensor);
 	if (ret)
-		return ret;
+		goto error_powerdown;
 
 	ret = cci_multi_reg_write(sensor->regmap, imx480_global_regs,
 				  ARRAY_SIZE(imx480_global_regs), NULL);
@@ -645,10 +717,6 @@ static int imx480_enable_stream(struct v4l2_subdev *sd,
 		goto error_powerdown;
 	}
 
-	state = v4l2_subdev_get_locked_active_state(&sensor->sd);
-	fmt = v4l2_subdev_state_get_format(state, 0);
-	mode = v4l2_find_nearest_size(imx480_modes, ARRAY_SIZE(imx480_modes),
-				      width, height, fmt->width, fmt->height);
 	ret = cci_multi_reg_write(sensor->regmap, mode->default_mode_regs,
 				  mode->default_mode_regs_length, NULL);
 	if (ret) {
@@ -731,13 +799,12 @@ static int imx480_init_controls(struct imx480 *sensor)
 	const struct imx480_mode *mode = &imx480_modes[0];
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
-	struct v4l2_ctrl *link_freq;
 	s64 exposure_max, hblank;
 	u64 pixel_rate;
 	int ret;
 
 	ctrl_hdlr = &sensor->ctrl_handler;
-	v4l2_ctrl_handler_init(ctrl_hdlr, 12);
+	v4l2_ctrl_handler_init(ctrl_hdlr, 16);
 
 	ret = v4l2_fwnode_device_parse(sensor->dev, &props);
 	if (ret) {
@@ -747,19 +814,20 @@ static int imx480_init_controls(struct imx480 *sensor)
 
 	v4l2_ctrl_new_fwnode_properties(ctrl_hdlr, &imx480_ctrl_ops, &props);
 
-	link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr,
-					   &imx480_ctrl_ops,
-					   V4L2_CID_LINK_FREQ,
-					   ARRAY_SIZE(link_freq_menu_items) - 1,
-					   0,
-					   link_freq_menu_items);
+	sensor->link_freq = v4l2_ctrl_new_int_menu(ctrl_hdlr,
+						   &imx480_ctrl_ops,
+						   V4L2_CID_LINK_FREQ,
+						   ARRAY_SIZE(link_freq_menu_items) - 1,
+						   IMX480_LINK_FREQ_INDEX,
+						   link_freq_menu_items);
 
 	/* pixel_rate = link_freq * 2 * nr_of_lanes / bits_per_sample */
-	pixel_rate = div_u64(IMX480_LINK_FREQ_DEFAULT * 2 * 4, 10);
+	pixel_rate = div_u64(mode->link_freq * 2 * 4, 10);
 
 	sensor->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &imx480_ctrl_ops,
 					       V4L2_CID_PIXEL_RATE, pixel_rate,
 					       pixel_rate, 1, pixel_rate);
+	sensor->pixel_rate->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
 	sensor->vblank = v4l2_ctrl_new_std(ctrl_hdlr,
 					   &imx480_ctrl_ops,
@@ -780,7 +848,8 @@ static int imx480_init_controls(struct imx480 *sensor)
 					     V4L2_CID_EXPOSURE,
 					     IMX480_EXPOSURE_MIN, exposure_max,
 					     IMX480_EXPOSURE_STEP,
-					     IMX480_EXPOSURE_DEFAULT);
+					     min_t(s64, IMX480_EXPOSURE_DEFAULT,
+						   exposure_max));
 
 	v4l2_ctrl_new_std(ctrl_hdlr, &imx480_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
 			  IMX480_ANA_GAIN_MIN, IMX480_ANA_GAIN_MAX,
@@ -807,7 +876,7 @@ static int imx480_init_controls(struct imx480 *sensor)
 		goto error;
 	}
 
-	link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	sensor->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	sensor->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 	sensor->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 	sensor->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
@@ -830,6 +899,7 @@ static int imx480_check_hwcfg(struct imx480 *sensor)
 	struct fwnode_handle *ep, *fwnode = dev_fwnode(sensor->dev);
 	unsigned long link_freq_bitmap;
 	struct clk *clk;
+	u64 link_freq;
 	int ret;
 
 	clk = devm_v4l2_sensor_clk_get(sensor->dev, NULL);
@@ -854,6 +924,21 @@ static int imx480_check_hwcfg(struct imx480 *sensor)
 				       link_freq_menu_items,
 				       ARRAY_SIZE(link_freq_menu_items),
 				       &link_freq_bitmap);
+
+	/*
+	 * 330 MHz is deliberately unsupported: the old table used HTS 776
+	 * for a 1928-pixel output and its timing units were never validated.
+	 * The saved stock trace instead reports 1459.2 Mbps/lane (729.6 MHz).
+	 * Do not silently substitute that rate when the endpoint requests another.
+	 */
+	if (!ret) {
+		link_freq = bus_cfg.link_frequencies[0];
+		if (link_freq != IMX480_LINK_FREQ_DEFAULT)
+			ret = dev_err_probe(sensor->dev, -EINVAL,
+					    "only 729.6 MHz link timing is supported\n");
+		else
+			sensor->link_freq_hz = link_freq;
+	}
 
 	v4l2_fwnode_endpoint_free(&bus_cfg);
 
@@ -917,6 +1002,9 @@ static int imx480_probe(struct i2c_client *client)
 		goto error_power_off;
 	}
 
+	/* The initial active format and controls use the same default mode. */
+	sensor->mode = imx480_find_mode(imx480_modes[0].width,
+					imx480_modes[0].height);
 	sensor->sd.internal_ops = &imx480_internal_ops;
 	sensor->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
 	sensor->pad.flags = MEDIA_PAD_FL_SOURCE;
@@ -928,6 +1016,10 @@ static int imx480_probe(struct i2c_client *client)
 		goto error_v4l2_ctrl_handler_free;
 	}
 
+	/*
+	 * v4l2_subdev_init_finalize() calls init_state() -> set_fmt(), so the
+	 * controls must exist first; set_fmt() bails out on !sensor->vblank.
+	 */
 	sensor->sd.state_lock = sensor->ctrl_handler.lock;
 	ret = v4l2_subdev_init_finalize(&sensor->sd);
 	if (ret < 0) {
@@ -943,6 +1035,11 @@ static int imx480_probe(struct i2c_client *client)
 		goto error_v4l2_subdev_cleanup;
 
 	pm_runtime_idle(sensor->dev);
+
+	dev_info(sensor->dev,
+		 "probe ok: link freq %llu Hz, default format %ux%u\n",
+		 sensor->link_freq_hz, sensor->mode->width,
+		 sensor->mode->height);
 
 	return 0;
 

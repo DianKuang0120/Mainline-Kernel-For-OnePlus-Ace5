@@ -1292,7 +1292,7 @@ static void csiphy_lanes_enable(struct csiphy_device *csiphy,
 
 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
 	/* The OPLUS front camera (IMX480 on CSIPHY4) uses settle count 26. */
-	if (csiphy->id == 4)
+	if (csiphy->id == 4 && !(cfg->csi2 && cfg->csi2->is_cphy))
 		settle_cnt = 26;
 	if (cfg->csi2 && cfg->csi2->is_cphy) {
 		/*

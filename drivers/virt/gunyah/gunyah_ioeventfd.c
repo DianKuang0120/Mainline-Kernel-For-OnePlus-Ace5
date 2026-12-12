@@ -106,8 +106,9 @@ static void gh_ioevent_unbind(struct gh_vm_function_instance *f)
 {
 	struct gh_ioeventfd *iofd = f->data;
 
-	eventfd_ctx_put(iofd->ctx);
+	/* Unlink first: gh_vm_mmio_write() takes the read lock and may race */
 	gh_vm_remove_io_handler(iofd->f->ghvm, &iofd->io_handler);
+	eventfd_ctx_put(iofd->ctx);
 	kfree(iofd);
 }
 

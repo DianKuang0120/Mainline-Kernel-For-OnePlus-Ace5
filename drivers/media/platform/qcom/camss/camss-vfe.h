@@ -117,7 +117,11 @@ struct vfe_hw_ops {
 	void (*vfe_wm_start)(struct vfe_device *vfe, u8 wm,
 			     struct vfe_line *line);
 	void (*vfe_wm_stop)(struct vfe_device *vfe, u8 wm);
+	/* Optional absolute-WM stop for PIX; RDI uses the legacy mapping. */
+	void (*vfe_wm_stop_pix)(struct vfe_device *vfe, u8 wm);
 	void (*vfe_buf_done)(struct vfe_device *vfe, int port_id);
+	/* Composite PIX completion is distinct from RDI3 (both use port 3). */
+	void (*vfe_pix_done)(struct vfe_device *vfe);
 	void (*vfe_wm_update)(struct vfe_device *vfe, u8 wm, u32 addr,
 			      struct vfe_line *line);
 };
@@ -134,6 +138,14 @@ struct vfe_isr_ops {
 struct vfe_subdev_resources {
 	bool is_lite;
 	u8 line_num;
+	/*
+	 * Optional fixed write-master assignment for a processed PIX output.
+	 * A zero count preserves the legacy one-WM line-id mapping.  Merely
+	 * describing the WMs does not expose PIX; line_num still controls that.
+	 * These are absolute PIX WMs, not indices in the logical RDI WM map.
+	 */
+	u8 pix_wm_num;
+	u8 pix_wm_idx[3];
 	bool has_pd;
 	char *pd_name;
 	bool has_vbif;
@@ -160,6 +172,7 @@ struct vfe_device {
 	int stream_count;
 	spinlock_t output_lock;
 	enum vfe_line_id wm_output_map[MSM_VFE_IMAGE_MASTERS_NUM];
+	u8 pix_wm_reserved;
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;
 	u8 was_streaming;
@@ -240,6 +253,7 @@ extern const struct camss_formats vfe_formats_rdi_8x96;
 extern const struct camss_formats vfe_formats_pix_8x96;
 extern const struct camss_formats vfe_formats_rdi_845;
 extern const struct camss_formats vfe_formats_pix_845;
+extern const struct camss_formats vfe_formats_pix_880;
 
 extern const struct vfe_hw_ops vfe_ops_4_1;
 extern const struct vfe_hw_ops vfe_ops_4_7;
@@ -263,6 +277,12 @@ void vfe_put(struct vfe_device *vfe);
  */
 bool vfe_is_lite(struct vfe_device *vfe);
 
+/* Lite line 3 is RDI3, not the processed PIX line of a full VFE. */
+static inline bool vfe_line_is_pix(struct vfe_line *line)
+{
+	return line->id == VFE_LINE_PIX && !vfe_is_lite(to_vfe(line));
+}
+
 /*
  * vfe_hw_version - Process write master done interrupt
  * @vfe: VFE Device
@@ -284,6 +304,9 @@ int vfe_enable_v2(struct vfe_line *line);
  * @wm: Write master id
  */
 void vfe_buf_done(struct vfe_device *vfe, int wm);
+
+/* Complete one buffer on a logical VFE line (for composite/CSID done IRQs). */
+void vfe_buf_done_line(struct vfe_device *vfe, enum vfe_line_id line_id);
 
 /*
  * vfe_get_output_v2 - Get vfe output line

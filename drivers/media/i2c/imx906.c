@@ -6,9 +6,8 @@
  * OPLUS camera kernel's CAM_CCI debug (see camera-android-capture/):
  *   - imx906_init_regs   : the full 422-write initialisation (incl. a ~287
  *                          write firmware/OTP blob through register 0x1000)
- *   - imx906_start_regs  : 11 writes that finish the mode setup and turn
- *                          streaming on (0x0100 = 1)
- *   - per-frame AE       : exposure 0x0e20, gain 0x0e58, frame length 0x0340
+ *   - imx906_start_regs  : remaining mode setup; controls precede stream-on
+ *   - exposure/gain      : 16-bit pairs at 0x0202/0x0204
  *
  * Wiring on giulia (downstream qcom,cam-sensor0): CCI0 master 1, CSI PHY1,
  * MCLK1 (gpio101, 19.2 MHz), reset gpio82, rails
@@ -23,6 +22,7 @@
 #include <linux/i2c.h>
 #include <linux/media-bus-format.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/videodev2.h>
@@ -39,22 +39,28 @@
 #define IMX906_CHIP_ID_LSB	0x06
 
 #define IMX906_REG_STREAM	0x0100
-#define IMX906_REG_EXPOSURE	0x0e20	/* 8-bit (observed) */
-#define IMX906_REG_GAIN		0x0e58	/* 8-bit (observed) */
-#define IMX906_REG_FLL		0x0340	/* frame length, low byte observed */
+/* The old first-register-only CCI trace is lossy, not an 8-bit AE map. */
+#define IMX906_REG_EXPOSURE	0x0202
+#define IMX906_REG_GAIN		0x0204
+#define IMX906_REG_GROUP_HOLD	0x0104
+#define IMX906_REG_FLL		0x0340	/* frame length */
 
 #define IMX906_MODE_WIDTH	4096
 #define IMX906_MODE_HEIGHT	3072
-#define IMX906_MODE_FLL_DEF	0x0d00
-#define IMX906_MODE_FLL_MIN	0x0d00
-#define IMX906_MODE_LLP		0x0d00
+#define IMX906_MODE_FLL_DEF	0x1d68
+#define IMX906_MODE_FLL_MIN	0x1d68
+#define IMX906_MODE_LLP		0x25d0
 #define IMX906_LINK_FREQ_DEF	2490000000
 #define IMX906_NUM_DATA_LANES	4
 
 #define IMX906_EXPOSURE_DEF	0x0400
-#define IMX906_EXPOSURE_MAX	0x0d00
-#define IMX906_GAIN_DEF		0x0100
-#define IMX906_GAIN_MAX		0x0fff
+/* Keep the previously exposed ceiling until mode-specific margins are verified. */
+#define IMX906_EXPOSURE_MAX	0x0cff
+/* Vendor CalculateExposure: gain = 16384 / (16384 - register).
+ * Keep the raw register ABI, but constrain it to the verified 1x..16x range.
+ */
+#define IMX906_GAIN_DEF		0
+#define IMX906_GAIN_MAX		0x3c00
 
 /* giulia rails, in the downstream cam-sensor0 order */
 static const char * const imx906_supply_names[] = {
@@ -83,6 +89,10 @@ struct imx906 {
 	struct v4l2_ctrl_handler ctrl_handler;
 	struct v4l2_ctrl *link_freq;
 	struct v4l2_ctrl *pixel_rate;
+	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *gain;
+	struct mutex mutex;
+	bool streaming;
 
 	const struct imx906_mode *cur_mode;
 };
@@ -109,6 +119,25 @@ static const struct imx906_mode imx906_modes[] = {
 		.link_freq_idx = 0,
 	},
 };
+
+/*
+ * Readout crop, 0 = full frame.
+ *
+ * The part has a single register table (4096x3072, one mode), and the VFE
+ * cannot crop an RDI stream (`vfe_set_selection()` rejects anything that is
+ * not VFE_LINE_PIX), so a preview had no way of asking for less than 12.6 MP
+ * and stayed at the full-frame frame rate.
+ *
+ * Cropping on the sensor side is the only lever the driver has: the window is
+ * programmed through 0x0344..0x034b, and everything downstream just receives a
+ * smaller frame.  Set it before opening the video node, e.g.
+ *
+ *	modprobe imx906 preview_crop=1024x768
+ */
+static char *imx906_preview_crop = "";
+module_param_named(preview_crop, imx906_preview_crop, charp, 0644);
+MODULE_PARM_DESC(preview_crop, "Readout crop as WxH (e.g. 1024x768); empty = full frame");
+
 
 static inline struct imx906 *to_imx906(struct v4l2_subdev *sd)
 {
@@ -149,6 +178,38 @@ static int imx906_write_table(struct imx906 *s, const struct imx906_reg *t,
 	return 0;
 }
 
+static int imx906_apply_crop(struct imx906 *s)
+{
+	unsigned int w = 0, h = 0, x0, y0, x1, y1;
+	int ret;
+
+	if (!imx906_preview_crop || !*imx906_preview_crop ||
+	    sscanf(imx906_preview_crop, "%ux%u", &w, &h) != 2)
+		return 0;
+
+	if (!w || !h || w > IMX906_MODE_WIDTH || h > IMX906_MODE_HEIGHT)
+		return -EINVAL;
+
+	/* Centre the window on the full frame. */
+	x0 = ((IMX906_MODE_WIDTH - w) / 2) & ~1u;
+	y0 = ((IMX906_MODE_HEIGHT - h) / 2) & ~1u;
+	x1 = x0 + w - 1;
+	y1 = y0 + h - 1;
+
+	ret = imx906_write_reg(s, 0x0344, x0 >> 8);
+	if (!ret) ret = imx906_write_reg(s, 0x0345, x0 & 0xff);
+	if (!ret) ret = imx906_write_reg(s, 0x0346, y0 >> 8);
+	if (!ret) ret = imx906_write_reg(s, 0x0347, y0 & 0xff);
+	if (!ret) ret = imx906_write_reg(s, 0x0348, x1 >> 8);
+	if (!ret) ret = imx906_write_reg(s, 0x0349, x1 & 0xff);
+	if (!ret) ret = imx906_write_reg(s, 0x034a, y1 >> 8);
+	if (!ret) ret = imx906_write_reg(s, 0x034b, y1 & 0xff);
+
+	dev_info(s->dev, "readout crop %ux%u at (%u,%u)\n", w, h, x0, y0);
+
+	return ret;
+}
+
 static int imx906_read_reg16(struct imx906 *s, u16 reg, u16 *val)
 {
 	u8 addr[2] = { reg >> 8, reg & 0xff };
@@ -164,15 +225,15 @@ static int imx906_read_reg16(struct imx906 *s, u16 reg, u16 *val)
 	return 0;
 }
 
-static int imx906_read_reg8(struct imx906 *s, u16 reg, u8 *val)
+/* Exposure, gain and frame length are 16 bit registers, big endian. */
+static int imx906_write_reg16(struct imx906 *s, u16 reg, u16 val)
 {
-	u8 addr[2] = { reg >> 8, reg & 0xff };
-	struct i2c_msg msgs[2] = {
-		{ .addr = s->client->addr, .flags = 0, .len = 2, .buf = addr },
-		{ .addr = s->client->addr, .flags = I2C_M_RD, .len = 1, .buf = val },
+	u8 buf[4] = { reg >> 8, reg & 0xff, val >> 8, val & 0xff };
+	struct i2c_msg msg = {
+		.addr = s->client->addr, .flags = 0, .len = 4, .buf = buf,
 	};
 
-	return i2c_transfer(s->client->adapter, msgs, 2) == 2 ? 0 : -EIO;
+	return i2c_transfer(s->client->adapter, &msg, 1) == 1 ? 0 : -EIO;
 }
 
 /* ---- power ---- */
@@ -295,15 +356,44 @@ out:
 
 /* ---- V4L2 subdev ---- */
 
+/*
+ * Program both AE controls under one group hold. Do not rely on
+ * __v4l2_ctrl_handler_setup() here: the control handler uses the same mutex
+ * as s_stream(), and the values must be replayed explicitly after the mode
+ * table and before the stream-on trigger.
+ */
+static int imx906_apply_ae(struct imx906 *s, u32 exposure, u32 gain)
+{
+	int ret, release_ret;
+
+	ret = imx906_write_reg(s, IMX906_REG_GROUP_HOLD, 0x01);
+	if (ret)
+		return ret;
+
+	ret = imx906_write_reg16(s, IMX906_REG_EXPOSURE, exposure);
+	if (!ret)
+		ret = imx906_write_reg16(s, IMX906_REG_GAIN, gain);
+
+	release_ret = imx906_write_reg(s, IMX906_REG_GROUP_HOLD, 0x00);
+	if (!ret)
+		ret = release_ret;
+
+	return ret;
+}
+
 static int imx906_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct imx906 *s = to_imx906(sd);
-	int ret;
+	int ret = 0;
+
+	mutex_lock(&s->mutex);
+	if (s->streaming == !!enable)
+		goto unlock;
 
 	if (enable) {
 		ret = pm_runtime_resume_and_get(s->dev);
 		if (ret)
-			return ret;
+			goto unlock;
 
 		ret = imx906_write_table(s, imx906_init_regs,
 					 ARRAY_SIZE(imx906_init_regs));
@@ -325,18 +415,39 @@ static int imx906_set_stream(struct v4l2_subdev *sd, int enable)
 					 ARRAY_SIZE(imx906_start_regs));
 		if (ret)
 			goto err;
-		usleep_range(5000, 6000);
+		/*
+		 * The init table programs its own exposure and gain, so the
+		 * values the userspace AE settled on have to be written again
+		 * after it, but BEFORE stream-on, to avoid saturated startup frames.
+		 */
+		ret = imx906_apply_ae(s, s->exposure->val, s->gain->val);
+		if (ret)
+			goto err;
+
+		/* Crop after the tables, which program the full frame. */
+		ret = imx906_apply_crop(s);
+		if (ret)
+			goto err;
+
+		ret = imx906_write_reg(s, IMX906_REG_STREAM, 0x01);
+		if (!ret)
+			ret = imx906_write_reg(s, 0x3010, 0x03);
+		if (ret)
+			goto err;
+		s->streaming = true;
 	} else {
 		ret = imx906_write_reg(s, IMX906_REG_STREAM, 0x00);
 		pm_runtime_put(s->dev);
-		if (ret)
-			return ret;
+		s->streaming = false;
 	}
 
-	return 0;
+	goto unlock;
 
 err:
+	imx906_write_reg(s, IMX906_REG_STREAM, 0x00);
 	pm_runtime_put(s->dev);
+unlock:
+	mutex_unlock(&s->mutex);
 	return ret;
 }
 
@@ -371,6 +482,17 @@ static void imx906_fill_fmt(const struct imx906_mode *mode,
 	fmt->code = MEDIA_BUS_FMT_SRGGB10_1X10;
 	fmt->field = V4L2_FIELD_NONE;
 	fmt->colorspace = V4L2_COLORSPACE_RAW;
+
+	/* Report the cropped size when preview_crop is set. */
+	if (imx906_preview_crop && *imx906_preview_crop) {
+		unsigned int w = 0, h = 0;
+
+		if (sscanf(imx906_preview_crop, "%ux%u", &w, &h) == 2 &&
+		    w && h && w <= mode->width && h <= mode->height) {
+			fmt->width = w;
+			fmt->height = h;
+		}
+	}
 }
 
 static int imx906_get_fmt(struct v4l2_subdev *sd,
@@ -395,6 +517,47 @@ static int imx906_set_fmt(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int imx906_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct imx906 *s = container_of(ctrl->handler, struct imx906,
+					ctrl_handler);
+	u32 exposure = s->exposure ? s->exposure->val : IMX906_EXPOSURE_DEF;
+	u32 gain = s->gain ? s->gain->val : IMX906_GAIN_DEF;
+	int ret;
+
+	/*
+	 * The controls are only meaningful once the sensor is powered, and the
+	 * init table rewrites them on every stream-on, so they are applied here
+	 * and explicitly re-applied from imx906_set_stream(). Cache controls
+	 * while powered down rather than waking an uninitialised sensor.
+	 */
+	ret = pm_runtime_get_if_in_use(s->dev);
+	if (ret <= 0)
+		return ret;
+
+	switch (ctrl->id) {
+	case V4L2_CID_EXPOSURE:
+		exposure = ctrl->val;
+		break;
+	case V4L2_CID_ANALOGUE_GAIN:
+		gain = ctrl->val;
+		break;
+	default:
+		ret = -EINVAL;
+		goto out;
+	}
+
+	ret = imx906_apply_ae(s, exposure, gain);
+out:
+	pm_runtime_put(s->dev);
+
+	return ret;
+}
+
+static const struct v4l2_ctrl_ops imx906_ctrl_ops = {
+	.s_ctrl = imx906_s_ctrl,
+};
+
 static const struct v4l2_subdev_video_ops imx906_video_ops = {
 	.s_stream = imx906_set_stream,
 };
@@ -418,9 +581,10 @@ static int imx906_init_controls(struct imx906 *s)
 	u8 max;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 2);
+	ret = v4l2_ctrl_handler_init(ctrl_hdlr, 4);
 	if (ret)
 		return ret;
+	ctrl_hdlr->lock = &s->mutex;
 
 	imx906_link_freq_menu[0] = imx906_link_freq;
 	max = ARRAY_SIZE(imx906_link_freq_menu) - 1;
@@ -435,6 +599,21 @@ static int imx906_init_controls(struct imx906 *s)
 	do_div(pixel_rate, 10);
 	s->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, NULL, V4L2_CID_PIXEL_RATE,
 					  pixel_rate, pixel_rate, 1, pixel_rate);
+
+	/*
+	 * Real AE controls.  Without them the sensor ran on whatever exposure
+	 * the init table happened to contain, which is why a bright room
+	 * clipped to white: nothing could ever bring the exposure down.
+	 *
+	 * Analogue gain is a Sony reciprocal register code, not Q8 gain.
+	 */
+	s->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx906_ctrl_ops,
+					V4L2_CID_EXPOSURE, 1,
+					IMX906_EXPOSURE_MAX, 1,
+					IMX906_EXPOSURE_DEF);
+	s->gain = v4l2_ctrl_new_std(ctrl_hdlr, &imx906_ctrl_ops,
+				    V4L2_CID_ANALOGUE_GAIN, 0, IMX906_GAIN_MAX, 1,
+				    IMX906_GAIN_DEF);
 
 	if (ctrl_hdlr->error) {
 		v4l2_ctrl_handler_free(ctrl_hdlr);
@@ -458,6 +637,7 @@ static int imx906_probe(struct i2c_client *client)
 		return -ENOMEM;
 	s->dev = dev;
 	s->client = client;
+	mutex_init(&s->mutex);
 
 	s->clk = devm_clk_get(dev, NULL);
 	if (IS_ERR(s->clk))

@@ -16,4 +16,11 @@ int gh_rm_call(void *rsc_mgr, u32 message_id, const void *req_buf, size_t req_bu
 int gh_rm_platform_pre_mem_share(struct gh_rm *rm, struct gh_rm_mem_parcel *mem_parcel);
 int gh_rm_platform_post_mem_reclaim(struct gh_rm *rm, struct gh_rm_mem_parcel *mem_parcel);
 
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+struct seq_file;
+void gh_rm_stats_dump(struct gh_rm *rm, struct seq_file *s);
+#else
+static inline void gh_rm_stats_dump(struct gh_rm *rm, void *s) { }
+#endif
+
 #endif

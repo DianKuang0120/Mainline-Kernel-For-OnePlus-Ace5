@@ -206,6 +206,19 @@ void gsi_trans_commit(struct gsi_trans *trans, bool ring_db);
 void gsi_trans_commit_wait(struct gsi_trans *trans);
 
 /**
+ * gsi_trans_commit_wait_timeout() - Commit a transaction with a bounded wait
+ * @trans: Transaction to commit
+ * @timeout: Maximum wait in jiffies
+ *
+ * A timeout drops only the waiter's reference.  The transaction and its DMA
+ * buffers remain owned by the channel until completion or channel reset.
+ *
+ * Return: 0 on completion, or -ETIMEDOUT.
+ */
+int gsi_trans_commit_wait_timeout(struct gsi_trans *trans,
+				  unsigned long timeout);
+
+/**
  * gsi_trans_read_byte() - Issue a single byte read TRE on a channel
  * @gsi:	GSI pointer
  * @channel_id:	Channel on which to read a byte

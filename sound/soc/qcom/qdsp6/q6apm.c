@@ -3,6 +3,7 @@
 
 #include <dt-bindings/soc/qcom,gpr.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -11,6 +12,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
+#include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -186,6 +188,9 @@ int q6apm_graph_media_format_shmem(struct q6apm_graph *graph,
 {
 	struct audioreach_module *module;
 
+	if (graph->info->raw_open)
+		return 0;
+
 	if (cfg->direction == SNDRV_PCM_STREAM_CAPTURE) {
 		module = q6apm_find_module_by_mid(graph, MODULE_ID_SH_MEM_PUSH_MODE);
 		if (!module)
@@ -197,8 +202,8 @@ int q6apm_graph_media_format_shmem(struct q6apm_graph *graph,
 	}
 
 	if (!module) {
-		dev_err(graph->dev, "No SHMEM module found in graph\n");
-		return -ENODEV;
+		dev_dbg(graph->dev, "No SHMEM module found in graph\n");
+		return 0;
 	}
 
 	return audioreach_set_media_format(graph, module, cfg);
@@ -283,6 +288,7 @@ int q6apm_alloc_fragments(struct q6apm_graph *graph, unsigned int dir, phys_addr
 	mutex_lock(&graph->lock);
 
 	data->dsp_buf = 0;
+	atomic_set(&data->hw_ptr, 0);
 
 	if (data->buf) {
 		mutex_unlock(&graph->lock);
@@ -319,15 +325,15 @@ int q6apm_alloc_fragments(struct q6apm_graph *graph, unsigned int dir, phys_addr
 }
 EXPORT_SYMBOL_GPL(q6apm_alloc_fragments);
 
-static int __q6apm_unmap_memory_fixed_region(struct device *dev, unsigned int graph_id,
+static int __q6apm_unmap_memory_fixed_region(struct q6apm *apm, unsigned int graph_id,
 					     bool is_pos_buf)
 {
 	struct apm_cmd_shared_mem_unmap_regions *cmd;
-	struct q6apm *apm = dev_get_drvdata(dev->parent);
 	struct audioreach_graph_info *info;
 	uint32_t mem_map_handle;
+	uint32_t pos_mask = is_pos_buf ? APM_MMAP_TOKEN_MAP_TYPE_POS_BUF : 0;
 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(sizeof(*cmd),
-						APM_CMD_SHARED_MEM_UNMAP_REGIONS, graph_id);
+					APM_CMD_SHARED_MEM_UNMAP_REGIONS, (graph_id | pos_mask));
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
@@ -354,13 +360,15 @@ static int __q6apm_unmap_memory_fixed_region(struct device *dev, unsigned int gr
 
 int q6apm_unmap_memory_fixed_region(struct device *dev, unsigned int graph_id)
 {
-	return __q6apm_unmap_memory_fixed_region(dev, graph_id, false);
+	return __q6apm_unmap_memory_fixed_region(dev_get_drvdata(dev->parent),
+						 graph_id, false);
 }
 EXPORT_SYMBOL_GPL(q6apm_unmap_memory_fixed_region);
 
 int q6apm_unmap_pos_buffer(struct device *dev, unsigned int graph_id)
 {
-	return __q6apm_unmap_memory_fixed_region(dev, graph_id, true);
+	return __q6apm_unmap_memory_fixed_region(dev_get_drvdata(dev->parent),
+						 graph_id, true);
 }
 EXPORT_SYMBOL_GPL(q6apm_unmap_pos_buffer);
 
@@ -440,6 +448,135 @@ int q6apm_set_real_module_id(struct device *dev, struct q6apm_graph *graph,
 }
 EXPORT_SYMBOL_GPL(q6apm_set_real_module_id);
 
+/*
+ * Vendor graphs (voice call, etc.) do not carry a shared memory endpoint:
+ * their data path starts inside the DSP firmware (e.g. the SAL module) and is
+ * fed by the modem, so there is no media format for the AP to program.  Such
+ * graphs must be opened as-is instead of failing the PCM open.
+ */
+static bool q6apm_graph_has_shmem_module(struct q6apm_graph *graph)
+{
+	if (q6apm_find_module_by_mid(graph, MODULE_ID_SH_MEM_PULL_MODE) ||
+	    q6apm_find_module_by_mid(graph, MODULE_ID_WR_SHARED_MEM_EP) ||
+	    q6apm_find_module_by_mid(graph, MODULE_ID_SH_MEM_PUSH_MODE) ||
+	    q6apm_find_module_by_mid(graph, MODULE_ID_RD_SHARED_MEM_EP))
+		return true;
+
+	return false;
+}
+
+/*
+ * Voice call graphs are fed by the modem through the SAL module, they have no
+ * PCM/shared-memory endpoint and none of their modules accept a media format.
+ * Device (backend) graphs never carry a SAL module, so they keep the normal
+ * format programming path.
+ */
+static bool q6apm_graph_is_voice(struct q6apm_graph *graph)
+{
+	if (q6apm_find_module_by_mid(graph, MODULE_ID_SAL) &&
+	    !q6apm_graph_has_shmem_module(graph))
+		return true;
+
+	return false;
+}
+
+static int q6apm_send_raw_module_param(struct q6apm_graph *graph, uint32_t iid,
+				       uint32_t param_id, const void *data, uint32_t len)
+{
+	struct apm_module_param_data *param_data;
+	int payload_size = ALIGN(APM_MODULE_PARAM_DATA_SIZE + len, 8);
+	void *p;
+
+	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(payload_size,
+						APM_CMD_SET_CFG, 0);
+	if (IS_ERR(pkt))
+		return -ENOMEM;
+
+	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+
+	param_data = p;
+	param_data->module_instance_id = iid;
+	param_data->error_code = 0;
+	param_data->param_id = param_id;
+	param_data->param_size = len;
+
+	p += APM_MODULE_PARAM_DATA_SIZE;
+	memcpy(p, data, len);
+	memset(p + len, 0, payload_size - APM_MODULE_PARAM_DATA_SIZE - len);
+
+	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+}
+
+/* "APMP": optional magic for the raw module parameter file */
+#define Q6APM_FW_PARAM_MAGIC	0x504d5041
+#define Q6APM_FW_CFG_MAGIC	0x434d5041	/* "APMC": raw APM SET_CFG blob */
+
+static int q6apm_send_raw_cfg(struct q6apm_graph *graph, const void *data, u32 len)
+{
+	int payload_size = ALIGN(len, 8);
+	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(payload_size,
+						APM_CMD_SET_CFG, 0);
+	void *p;
+
+	if (IS_ERR(pkt))
+		return -ENOMEM;
+
+	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+	memcpy(p, data, len);
+	memset(p + len, 0, payload_size - len);
+
+	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+}
+
+/*
+ * Apply raw vendor module parameters from
+ * /lib/firmware/qcom/apm-g<graph-id>-params.bin.
+ * Records: [u32 instance-id][u32 param-id][u32 len][data, 4 byte aligned].
+ */
+static void q6apm_apply_fw_module_params(struct q6apm_graph *graph)
+{
+	char fwname[64];
+	const struct firmware *fw;
+	const u8 *buf;
+	size_t off = 0;
+
+	snprintf(fwname, sizeof(fwname), "qcom/apm-g%d-params.bin", graph->id);
+	if (request_firmware(&fw, fwname, graph->dev))
+		return;
+
+	buf = fw->data;
+	if (fw->size >= 8 && get_unaligned_le32(buf) == Q6APM_FW_CFG_MAGIC) {
+		u32 clen = get_unaligned_le32(buf + 4);
+
+		if (8 + clen > fw->size) {
+			release_firmware(fw);
+			return;
+		}
+		dev_dbg(graph->dev, "graph %d: raw cal blob %u bytes\n",
+			graph->id, clen);
+		q6apm_send_raw_cfg(graph, buf + 8, clen);
+		off = 8 + ALIGN(clen, 4);
+	} else if (fw->size >= 4 && get_unaligned_le32(buf) == Q6APM_FW_PARAM_MAGIC) {
+		off = 4;
+	}
+
+	while (off + 12 <= fw->size) {
+		u32 iid = get_unaligned_le32(buf + off);
+		u32 pid = get_unaligned_le32(buf + off + 4);
+		u32 len = get_unaligned_le32(buf + off + 8);
+
+		if (off + 12 + len > fw->size)
+			break;
+
+		dev_dbg(graph->dev, "graph %d: set param 0x%x on iid 0x%x (%u bytes)\n",
+			graph->id, pid, iid, len);
+		q6apm_send_raw_module_param(graph, iid, pid, buf + off + 12, len);
+		off += 12 + ALIGN(len, 4);
+	}
+
+	release_firmware(fw);
+}
+
 int q6apm_graph_media_format_pcm(struct q6apm_graph *graph, struct audioreach_module_config *cfg)
 {
 	struct audioreach_graph_info *info = graph->info;
@@ -447,6 +584,16 @@ int q6apm_graph_media_format_pcm(struct q6apm_graph *graph, struct audioreach_mo
 	struct audioreach_container *container;
 	struct audioreach_module *module;
 	int ret;
+
+	if (graph->info->raw_open) {
+		dev_dbg(graph->dev, "raw vendor graph, skipping media format\n");
+		return 0;
+	}
+
+	if (q6apm_graph_is_voice(graph)) {
+		dev_dbg(graph->dev, "voice graph, skipping media format\n");
+		return 0;
+	}
 
 	list_for_each_entry(sgs, &info->sg_list, node) {
 		list_for_each_entry(container, &sgs->container_list, node) {
@@ -743,19 +890,21 @@ struct q6apm_graph *q6apm_graph_open(struct device *dev, q6apm_cb cb,
 	graph->id = ar_graph->id;
 	graph->dev = dev;
 
-	if (dir == SNDRV_PCM_STREAM_PLAYBACK) {
-		iid = q6apm_graph_get_module_iid(graph, MODULE_ID_SH_MEM_PULL_MODE);
-		if (iid < 0)
-			iid = q6apm_graph_get_module_iid(graph, MODULE_ID_WR_SHARED_MEM_EP);
-		else
-			graph->info->is_push_pull_mode = true;
+	if (!graph->info->raw_open) {
+		if (dir == SNDRV_PCM_STREAM_PLAYBACK) {
+			iid = q6apm_graph_get_module_iid(graph, MODULE_ID_SH_MEM_PULL_MODE);
+			if (iid < 0)
+				iid = q6apm_graph_get_module_iid(graph, MODULE_ID_WR_SHARED_MEM_EP);
+			else
+				graph->info->is_push_pull_mode = true;
 
-	} else {
-		iid = q6apm_graph_get_module_iid(graph, MODULE_ID_SH_MEM_PUSH_MODE);
-		if (iid < 0)
-			iid = q6apm_graph_get_module_iid(graph, MODULE_ID_RD_SHARED_MEM_EP);
-		else
-			graph->info->is_push_pull_mode = true;
+		} else {
+			iid = q6apm_graph_get_module_iid(graph, MODULE_ID_SH_MEM_PUSH_MODE);
+			if (iid < 0)
+				iid = q6apm_graph_get_module_iid(graph, MODULE_ID_RD_SHARED_MEM_EP);
+			else
+				graph->info->is_push_pull_mode = true;
+		}
 	}
 
 	if (iid > 0)
@@ -769,6 +918,12 @@ struct q6apm_graph *q6apm_graph_open(struct device *dev, q6apm_cb cb,
 		ret = PTR_ERR(graph->port);
 		goto free_graph;
 	}
+
+	/*
+	 * Vendor parameters (e.g. the voice-call VSID) are applied in
+	 * q6apm_graph_prepare(), after the graph has been opened and before
+	 * APM_CMD_GRAPH_PREPARE, matching the AGM session flow.
+	 */
 
 	return graph;
 
@@ -795,6 +950,10 @@ EXPORT_SYMBOL_GPL(q6apm_graph_close);
 
 int q6apm_graph_prepare(struct q6apm_graph *graph)
 {
+	/* Vendor module params (voice cal, VSID) must be set after open and
+	 * before prepare, matching the AGM session flow. */
+	q6apm_apply_fw_module_params(graph);
+
 	return audioreach_graph_mgmt_cmd(graph->ar_graph, APM_CMD_GRAPH_PREPARE);
 }
 EXPORT_SYMBOL_GPL(q6apm_graph_prepare);
@@ -843,6 +1002,21 @@ static int q6apm_audio_probe(struct snd_soc_component *component)
 
 static void q6apm_audio_remove(struct snd_soc_component *component)
 {
+	struct q6apm *apm = dev_get_drvdata(component->dev);
+	struct audioreach_graph_info *info;
+	int id;
+
+	/*
+	 * The card core removes components before freeing the PCMs, so
+	 * q6apm-dai's pcm_free() runs after the topology (and graph_info)
+	 * is gone and can no longer unmap. Release the DSP mappings here,
+	 * otherwise the next pcm_new() fails to map the same buffer again.
+	 */
+	idr_for_each_entry(&apm->graph_info_idr, info, id) {
+		__q6apm_unmap_memory_fixed_region(apm, id, false);
+		__q6apm_unmap_memory_fixed_region(apm, id, true);
+	}
+
 	/* remove topology */
 	snd_soc_tplg_component_remove(component);
 }
@@ -866,8 +1040,6 @@ static int apm_probe(gpr_device_t *gdev)
 	if (!apm)
 		return -ENOMEM;
 
-	dev_set_drvdata(dev, apm);
-
 	mutex_init(&apm->lock);
 	apm->dev = dev;
 	apm->gdev = gdev;
@@ -881,6 +1053,7 @@ static int apm_probe(gpr_device_t *gdev)
 
 	idr_init(&apm->modules_idr);
 
+	dev_set_drvdata(dev, apm);
 	g_apm = apm;
 
 	q6apm_get_apm_state(apm);
@@ -900,6 +1073,7 @@ static int apm_probe(gpr_device_t *gdev)
 
 static void apm_remove(gpr_device_t *gdev)
 {
+	g_apm = NULL;
 	of_platform_depopulate(&gdev->dev);
 	snd_soc_unregister_component(&gdev->dev);
 }
@@ -923,6 +1097,9 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 	struct gpr_ibasic_rsp_result_t *result;
 	const struct gpr_hdr *hdr = &data->hdr;
 	int graph_id, is_pos_buf;
+
+	if (!apm)
+		return 0;
 
 	result = data->payload;
 
@@ -952,16 +1129,22 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 			wake_up(&apm->wait);
 			break;
 		case APM_CMD_SHARED_MEM_UNMAP_REGIONS:
-			apm->result.opcode = hdr->opcode;
-			apm->result.status = 0;
-			rsp = data->payload;
-
-			info = idr_find(&apm->graph_info_idr, hdr->token);
-			if (info)
-				info->mem_map_handle = 0;
-			else
+			apm->result.opcode = result->opcode;
+			apm->result.status = result->status;
+			if (result->status)
 				dev_err(dev, "Error (%d) Processing 0x%08x cmd\n", result->status,
 					result->opcode);
+
+			graph_id = hdr->token & APM_MMAP_TOKEN_GID_MASK;
+			is_pos_buf = hdr->token & APM_MMAP_TOKEN_MAP_TYPE_POS_BUF;
+
+			info = idr_find(&apm->graph_info_idr, graph_id);
+			if (info && !result->status) {
+				if (is_pos_buf)
+					info->pos_buf_mem_map_handle = 0;
+				else
+					info->mem_map_handle = 0;
+			}
 
 			wake_up(&apm->wait);
 			break;

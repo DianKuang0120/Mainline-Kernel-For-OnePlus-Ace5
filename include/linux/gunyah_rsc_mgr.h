@@ -42,6 +42,7 @@ enum gh_rm_vm_status {
 	GH_RM_VM_STATUS_EXITED		= 9,
 	GH_RM_VM_STATUS_RESETTING	= 10,
 	GH_RM_VM_STATUS_RESET		= 11,
+	GH_RM_VM_STATUS_RESET_FAILED	= 12,
 };
 
 struct gh_rm_vm_status_payload {

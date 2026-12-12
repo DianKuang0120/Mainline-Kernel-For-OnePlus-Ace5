@@ -165,14 +165,25 @@ static const struct imx906_reg imx906_init_regs[] = {
 };
 
 static const struct imx906_reg imx906_start_regs[] = {
-	/* 0x0303/0x0302 are per-frame AE values captured from a different
-	 * moment; writing 0x0303=0x60 before stream-on wedges the sensor. */
+	/*
+	 * 0x0303/0x0302 are per-frame AE values captured from a different
+	 * moment; writing 0x0303=0x60 before stream-on wedges the sensor.
+	 *
+	 * Exposure (0x0202/0x0203) and gain (0x0204/0x0205) are deliberately
+	 * not programmed here.  The capture was taken on a bright scene and
+	 * carried 3612 exposure lines plus 0x3f00 of analogue gain, which
+	 * clipped every sunny frame to pure white.  imx906_set_stream() now
+	 * runs __v4l2_ctrl_handler_setup() after this table and before stream-on,
+	 * so the values the
+	 * exposure/analogue gain controls hold (default 1024 lines, 1.0x) win.
+	 */
 	{ 0x0104, 0x01 },	{ 0x3160, 0x00 },
-	{ 0x0340, 0x1d },	{ 0x0341, 0x68 },	{ 0x0202, 0x0e },	{ 0x0203, 0x1c },
-	{ 0x0204, 0x3f },	{ 0x0205, 0x00 },	{ 0x020e, 0x01 },	{ 0x020f, 0x00 },
+	{ 0x0340, 0x1d },	{ 0x0341, 0x68 },
+	{ 0x020e, 0x01 },	{ 0x020f, 0x00 },
 	{ 0x0104, 0x00 },	{ 0x0b8e, 0x01 },	{ 0x0b8f, 0x00 },	{ 0x0b90, 0x02 },
 	{ 0x0b91, 0x1c },	{ 0x0b92, 0x01 },	{ 0x0b93, 0x96 },	{ 0x0b94, 0x01 },
-	{ 0x0b95, 0x00 },	{ 0x0100, 0x01 },	{ 0x3010, 0x03 },
+	{ 0x0b95, 0x00 },
+	/* Stream-on and the captured 0x3010 latch follow control setup. */
 };
 
 #endif

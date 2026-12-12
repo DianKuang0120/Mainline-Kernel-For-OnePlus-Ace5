@@ -399,8 +399,11 @@ static int qcomtee_object_invoke(struct tee_context *ctx,
 	struct qcomtee_object *object;
 	int i, ret, result;
 
-	if (qcomtee_params_check(params, arg->num_params))
+	if (qcomtee_params_check(params, arg->num_params)) {
+		pr_info("qcomtee_object_invoke: params_check failed (num=%u)\n",
+			arg->num_params);
 		return -EINVAL;
+	}
 
 	/* First, handle reserved operations: */
 	if (arg->op == QCOMTEE_MSG_OBJECT_OP_RELEASE) {
@@ -424,11 +427,16 @@ static int qcomtee_object_invoke(struct tee_context *ctx,
 	/* Get an object to invoke. */
 	if (arg->id == TEE_OBJREF_NULL) {
 		/* Use ROOT if TEE_OBJREF_NULL is invoked. */
-		if (qcomtee_root_object_check(arg->op, params, arg->num_params))
+		if (qcomtee_root_object_check(arg->op, params, arg->num_params)) {
+			pr_info("qcomtee_object_invoke: root_object_check failed (op=%u num=%u)\n",
+				arg->op, arg->num_params);
 			return -EINVAL;
+		}
 
 		object = ROOT_QCOMTEE_OBJECT;
 	} else if (find_qtee_object(&object, arg->id, ctxdata)) {
+		pr_info("qcomtee_object_invoke: find_qtee_object failed (id=%llu)\n",
+			arg->id);
 		return -EINVAL;
 	}
 
@@ -709,6 +717,7 @@ static int qcomtee_probe(struct platform_device *pdev)
 	if (!qcomtee)
 		return -ENOMEM;
 
+	qcomtee->dev = &pdev->dev;
 	pool = qcomtee_shm_pool_alloc();
 	if (IS_ERR(pool)) {
 		err = PTR_ERR(pool);
@@ -761,6 +770,13 @@ static int qcomtee_probe(struct platform_device *pdev)
 		QTEE_VERSION_GET_MINOR(qcomtee->qtee_version),
 		QTEE_VERSION_GET_PATCH(qcomtee->qtee_version));
 
+	/* Best effort: load the fingerprint TA if its firmware is present. */
+	qcomtee_fp_load(qcomtee);
+	err = qcomtee_fp_init(qcomtee);
+	if (err)
+		pr_warn("failed to create fingerprint command device: %d\n",
+			err);
+
 	return 0;
 
 err_dest_wq:
@@ -790,6 +806,28 @@ static void qcomtee_remove(struct platform_device *pdev)
 {
 	struct qcomtee *qcomtee = platform_get_drvdata(pdev);
 
+	/* Stop RELEASE retries so destroy_workqueue() below cannot hang. */
+	qcomtee->removing = true;
+
+	qcomtee_fp_exit(qcomtee);
+
+	if (qcomtee->fp_ctl) {
+		qcomtee_object_put(qcomtee->fp_ctl);
+		qcomtee->fp_ctl = NULL;
+	}
+	if (qcomtee->fp_spi_ctl) {
+		qcomtee_object_put(qcomtee->fp_spi_ctl);
+		qcomtee->fp_spi_ctl = NULL;
+	}
+	if (qcomtee->fp_jv_region) {
+		qcomtee_object_put(qcomtee->fp_jv_region);
+		qcomtee->fp_jv_region = NULL;
+	}
+	if (qcomtee->fp_km64_ctl) {
+		qcomtee_object_put(qcomtee->fp_km64_ctl);
+		qcomtee->fp_km64_ctl = NULL;
+	}
+
 	teedev_close_context(qcomtee->ctx);
 	/* Wait for RELEASE operations to be processed for QTEE objects. */
 	tee_device_unregister(qcomtee->teedev);
@@ -798,7 +836,12 @@ static void qcomtee_remove(struct platform_device *pdev)
 	kfree(qcomtee);
 }
 
-static const struct platform_device_id qcomtee_ids[] = { { "qcomtee", 0 }, {} };
+static const struct platform_device_id qcomtee_ids[] = {
+	{
+		.name = "qcomtee",
+	},
+	{ }
+};
 MODULE_DEVICE_TABLE(platform, qcomtee_ids);
 
 static struct platform_driver qcomtee_platform_driver = {

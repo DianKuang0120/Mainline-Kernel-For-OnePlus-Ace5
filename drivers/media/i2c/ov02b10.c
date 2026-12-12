@@ -447,7 +447,13 @@ static void ov02b10_update_pad_format(const struct ov02b10_mode *mode,
 {
 	fmt->width = mode->width;
 	fmt->height = mode->height;
-	fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	/*
+	 * The OV02B10 leaves register 0x4300 (Bayer order) at its power-on
+	 * default and the driver never programs it; measured on hardware the
+	 * first row starts with R, so the bus format is RGGB.  The original
+	 * SBGGR10 here swapped red and blue in every frame.
+	 */
+	fmt->code = MEDIA_BUS_FMT_SRGGB10_1X10;
 	fmt->field = V4L2_FIELD_NONE;
 }
 
@@ -658,7 +664,7 @@ static int ov02b10_enum_mbus_code(struct v4l2_subdev *sd,
 	if (code->index > 0)
 		return -EINVAL;
 
-	code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	code->code = MEDIA_BUS_FMT_SRGGB10_1X10;
 
 	return 0;
 }
@@ -670,7 +676,7 @@ static int ov02b10_enum_frame_size(struct v4l2_subdev *sd,
 	if (fse->index >= ARRAY_SIZE(supported_modes))
 		return -EINVAL;
 
-	if (fse->code != MEDIA_BUS_FMT_SBGGR10_1X10)
+	if (fse->code != MEDIA_BUS_FMT_SRGGB10_1X10)
 		return -EINVAL;
 
 	fse->min_width = supported_modes[fse->index].width;

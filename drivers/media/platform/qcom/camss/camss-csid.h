@@ -69,6 +69,7 @@ struct csid_phy_config {
 	u8 lane_cnt;
 	u32 lane_assign;
 	u32 en_vc;
+	bool pix_enabled;
 	u8 need_vc_update;
 	/* the link is C-PHY: RX_CFG0.PHY_TYPE_SEL has to say so */
 	bool is_cphy;
@@ -144,6 +145,8 @@ struct csid_hw_ops {
 
 struct csid_subdev_resources {
 	bool is_lite;
+	/* CSID_TOP buffer-done bit for a processed PIX composite output. */
+	u32 pix_done_mask;
 	const struct csid_hw_ops *hw_ops;
 	const struct parent_dev_ops *parent_dev_ops;
 	const struct csid_formats *formats;

@@ -4,6 +4,7 @@
  */
 
 #include "drm/drm_bridge_connector.h"
+#include "drm/drm_connector.h"
 
 #include "msm_kms.h"
 #include "dsi.h"
@@ -275,7 +276,8 @@ static void dsi_mgr_bridge_power_off(struct drm_bridge *bridge)
 	dsi_mgr_phy_disable(id);
 }
 
-static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
+static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge,
+				      struct drm_atomic_commit *commit)
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
@@ -331,7 +333,8 @@ void msm_dsi_manager_tpg_enable(void)
 	}
 }
 
-static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge)
+static void dsi_mgr_bridge_post_disable(struct drm_bridge *bridge,
+					struct drm_atomic_commit *commit)
 {
 	int id = dsi_mgr_bridge_get_id(bridge);
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
@@ -445,9 +448,12 @@ static int dsi_mgr_bridge_attach(struct drm_bridge *bridge,
 }
 
 static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
+	.atomic_create_state = drm_atomic_helper_bridge_create_state,
+	.atomic_destroy_state = drm_atomic_helper_bridge_destroy_state,
+	.atomic_duplicate_state = drm_atomic_helper_bridge_duplicate_state,
 	.attach = dsi_mgr_bridge_attach,
-	.pre_enable = dsi_mgr_bridge_pre_enable,
-	.post_disable = dsi_mgr_bridge_post_disable,
+	.atomic_pre_enable = dsi_mgr_bridge_pre_enable,
+	.atomic_post_disable = dsi_mgr_bridge_post_disable,
 	.mode_set = dsi_mgr_bridge_mode_set,
 	.mode_valid = dsi_mgr_bridge_mode_valid,
 };
@@ -483,6 +489,45 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 	if (IS_ERR(connector)) {
 		DRM_ERROR("Unable to create bridge connector\n");
 		return PTR_ERR(connector);
+	}
+	/*
+	 * Expose the HDR_OUTPUT_METADATA property for panels that advertise
+	 * HDR support, so that userspace can drive HDR output. The DSI link
+	 * carries the pixel data as-is; tone mapping is left to userspace.
+	 *
+	 * Userspace decides whether an output supports HDR / wide gamut from
+	 * the connector properties and the EDID, so also provide a
+	 * "Colorspace" property with BT.2020 RGB (many compositors require it
+	 * to consider the output wide-gamut capable) and a "max bpc" property
+	 * for the 10 bits per component the panel is driven with.
+	 */
+	if (msm_dsi->next_bridge && msm_dsi->next_bridge->of_node &&
+	    of_property_read_bool(msm_dsi->next_bridge->of_node, "hdr-enabled")) {
+		drm_connector_attach_hdr_output_metadata_property(connector);
+
+		if (drm_mode_create_dp_colorspace_property(connector,
+				BIT(DRM_MODE_COLORIMETRY_BT2020_RGB)) == 0)
+			drm_connector_attach_colorspace_property(connector);
+
+		/*
+		 * drm_connector_attach_max_bpc_property() writes
+		 * connector->state->max_bpc, so the connector needs a state
+		 * first. Mirror what drmm_connector_hdmi_init() does: prefer
+		 * atomic_create_state(), which returns the state the caller is
+		 * responsible for, and fall back to reset() otherwise.
+		 */
+		if (connector->funcs->atomic_create_state) {
+			struct drm_connector_state *state;
+
+			state = connector->funcs->atomic_create_state(connector);
+			if (IS_ERR(state))
+				return PTR_ERR(state);
+
+			connector->state = state;
+		} else if (connector->funcs->reset) {
+			connector->funcs->reset(connector);
+		}
+		drm_connector_attach_max_bpc_property(connector, 8, 10);
 	}
 
 	return 0;

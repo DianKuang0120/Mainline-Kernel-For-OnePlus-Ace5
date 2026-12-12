@@ -62,6 +62,40 @@
 #define CSID_CSI2_RDIN_IRQ_MASK(rdi)	(0xF0 + 0x10 * (rdi))
 #define CSID_CSI2_RDIN_IRQ_SET(rdi)	(0xF8 + 0x10 * (rdi))
 
+/*
+ * The vendor feeds the IFE from the CSID PPP (ping-pong pixel) path, not the
+ * IPP path, so this bring-up drives PPP.  Offsets from the vendor CSID880
+ * register description.
+ */
+#define CSID_PPP_CFG0			0x0B00
+#define CSID_PPP_CTRL			0x0B04
+#define CSID_PPP_MULTI_VCDT		0x0B0C
+#define CSID_PPP_CFG1			0x0B10
+#define CSID_PPP_FRAME_CFG		0x0B30
+#define CSID_PPP_EPOCH_CFG		0x0B34
+#define CSID_PPP_HCROP			0x0B5C
+#define CSID_PPP_VCROP			0x0B60
+#define CSID_PPP_MEASURE_CFG0		0x0B84
+#define CSID_PPP_MEASURE_0		0x0B8C
+#define CSID_PPP_IRQ_STATUS		0x0CC
+#define CSID_PPP_IRQ_MASK		0x0D0
+#define CSID_PPP_IRQ_CLEAR		0x0D4
+#define CSID_PPP_IRQ_SET		0x0D8
+#define CSID_PPP_MULTI_VCDT_VALUE	0x2381d	/* vendor mapping for this sensor */
+#define CSID_IPP_EPOCH_CFG		0x334
+#define		CSID_PPP_RUP_AUP		0x40004
+#define		CSID_PPP_CFG0_EN		BIT(31)
+#define		CSID_PPP_CFG1_PIX_STORE		BIT(14)
+#define		CSID_IPP_IRQ_SOF		BIT(4)
+#define		CSID_IPP_IRQ_EOF		BIT(3)
+#define		CSID_IPP_IRQ_EPOCH0		BIT(21)
+#define CSID_IPP_HCROP			0x35C
+#define CSID_IPP_VCROP			0x360
+#define CSID_IPP_MEASURE_CFG0		0x384
+#define CSID_IPP_MEASURE_0		0x388
+#define CSID_IPP_FRAME_ID		0x400
+#define CSID_CSI2_RX_IRQ_STATUS		0x9C
+
 #define CSID_CSI2_RX_CFG0		0x200
 #define		CSI2_RX_CFG0_NUM_ACTIVE_LANES	0
 #define		CSI2_RX_CFG0_VC_MODE		3
@@ -162,8 +196,19 @@ static void __csid_configure_wrapper(struct csid_device *csid)
 	if (csid->res->is_lite)
 		return;
 
-	val = OUTPUT_IFE_EN | INTERNAL_CSID;
+	if (camss_csid_route >= 0)
+		val = (u32)camss_csid_route;
+	else
+		val = OUTPUT_IFE_EN | INTERNAL_CSID;
+
 	writel(val, csid->camss->csid_wrapper_base + CSID_IO_PATH_CFG0(csid->id));
+}
+
+static bool csid_pix_output_enabled(struct csid_device *csid)
+{
+	return camss_pix_enable && !csid->res->is_lite && csid->res->pix_done_mask &&
+	       csid->id < csid->camss->res->vfe_num &&
+	       csid->camss->vfe[csid->id].res->line_num > VFE_LINE_PIX;
 }
 
 static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 port, u8 vc)
@@ -228,11 +273,102 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	writel(val, csid->base + CSID_RDI_CFG0(port));
 }
 
+static void __csid_configure_pix_stream(struct csid_device *csid, u8 enable)
+{
+	struct v4l2_mbus_framefmt *fmt = &csid->fmt[MSM_CSID_PAD_SINK];
+	const struct csid_format_info *format;
+
+	if (!enable) {
+		writel(readl(csid->base + CSID_PPP_CFG0) & ~CSID_PPP_CFG0_EN,
+		       csid->base + CSID_PPP_CFG0);
+		writel(0, csid->base + CSID_PPP_CTRL);
+		return;
+	}
+
+	format = csid_get_fmt_entry(csid->res->formats->formats,
+				    csid->res->formats->nformats, fmt->code);
+
+	/*
+	 * The vendor feeds the IFE from the PPP path with cid 1 and a multi
+	 * VC/DT mapping; both the path cfg0 and that mapping are needed before
+	 * the path accepts packets.
+	 */
+	/*
+	 * Vendor PPP cfg0 for this sensor is 0x09b02240 (the PPP path expects
+	 * DT 0x30, not the RAW10 DT of the RDI paths), so mirror it exactly and
+	 * add the path enable bit.
+	 */
+	(void)format;
+	writel(0x09b02240 | CSID_PPP_CFG0_EN, csid->base + CSID_PPP_CFG0);
+
+	writel(CSID_PPP_MULTI_VCDT_VALUE, csid->base + CSID_PPP_MULTI_VCDT);
+	writel(CSID_PPP_CFG1_PIX_STORE, csid->base + CSID_PPP_CFG1);
+
+	writel((fmt->width - 1) << 16, csid->base + CSID_PPP_HCROP);
+	writel((fmt->height - 1) << 16, csid->base + CSID_PPP_VCROP);
+	writel(0, csid->base + CSID_PPP_FRAME_CFG);
+	writel(0x1f << 8, csid->base + CSID_PPP_MEASURE_CFG0);
+	writel((fmt->height << 16) | fmt->width,
+	       csid->base + CSID_PPP_MEASURE_0);
+	/* The vendor programs no CAMIF epoch for PPP and leaves ctrl at 0. */
+	writel(0, csid->base + CSID_PPP_EPOCH_CFG);
+	writel(0, csid->base + CSID_PPP_CTRL);
+
+	writel(0x7FFF, csid->base + CSID_PPP_IRQ_CLEAR);
+	writel(CSID_IPP_IRQ_SOF | CSID_IPP_IRQ_EOF | CSID_IPP_IRQ_EPOCH0,
+	       csid->base + CSID_PPP_IRQ_SET);
+
+	dev_info(csid->camss->dev,
+		 "bringup csid%d PPP: cfg0=0x%08x cfg1=0x%08x ctrl=0x%08x "
+		 "vcdt=0x%08x ppp_status=0x%08x top_status=0x%08x\n",
+		 csid->id, readl(csid->base + CSID_PPP_CFG0),
+		 readl(csid->base + CSID_PPP_CFG1),
+		 readl(csid->base + CSID_PPP_CTRL),
+		 readl(csid->base + CSID_PPP_MULTI_VCDT),
+		 readl(csid->base + CSID_PPP_IRQ_STATUS),
+		 readl(csid->base + CSID_TOP_IRQ_STATUS));
+}
+
+static void csid_pix_probe_work(struct work_struct *work);
+
+static DECLARE_DELAYED_WORK(csid_pix_probe, csid_pix_probe_work);
+static struct csid_device *csid_pix_probe_dev;
+
+static void csid_pix_probe_work(struct work_struct *work)
+{
+	struct csid_device *csid = csid_pix_probe_dev;
+
+	if (!csid)
+		return;
+
+	dev_info(csid->camss->dev,
+		 "bringup csid%d after 2s: ipp_status=0x%08x frame_id=0x%08x "
+		 "ipp_mask=0x%08x rx_status=0x%08x top_status=0x%08x cfg0=0x%08x ctrl=0x%08x\n",
+		 csid->id,
+		 readl(csid->base + CSID_PPP_IRQ_STATUS),
+		 readl(csid->base + CSID_IPP_FRAME_ID),
+		 readl(csid->base + CSID_PPP_IRQ_MASK),
+		 readl(csid->base + CSID_CSI2_RX_IRQ_STATUS),
+		 readl(csid->base + CSID_TOP_IRQ_STATUS),
+		 readl(csid->base + CSID_PPP_CFG0),
+		 readl(csid->base + CSID_PPP_CTRL));
+}
+
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	u8 i;
 
 	__csid_configure_wrapper(csid);
+
+	if (!enable)
+		dev_info(csid->camss->dev,
+			 "bringup csid%d stop: rx_status=0x%08x ipp_status=0x%08x "
+			 "frame_id=0x%08x top_status=0x%08x\n",
+			 csid->id,
+			 readl(csid->base + CSID_CSI2_RX_IRQ_STATUS),
+			 readl(csid->base + CSID_PPP_IRQ_STATUS),
+			 readl(csid->base + CSID_IPP_FRAME_ID),
+			 readl(csid->base + CSID_TOP_IRQ_STATUS));
 
 	/* Loop through all enabled ports and configure a stream for each */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
@@ -241,6 +377,19 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 			__csid_configure_rx(csid, &csid->phy, 0);
 			__csid_ctrl_rdi(csid, enable, i);
 		}
+
+	if (camss_pix_enable && csid->phy.pix_enabled) {
+		if (enable) {
+			__csid_configure_rx(csid, &csid->phy, 0);
+			__csid_configure_pix_stream(csid, 1);
+			csid_pix_probe_dev = csid;
+			schedule_delayed_work(&csid_pix_probe, 2 * HZ);
+		} else {
+			cancel_delayed_work_sync(&csid_pix_probe);
+			csid_pix_probe_dev = NULL;
+			__csid_configure_pix_stream(csid, 0);
+		}
+	}
 }
 
 static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
@@ -250,10 +399,22 @@ static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
 
 static void csid_subdev_reg_update(struct csid_device *csid, int port_id, bool clear)
 {
-	if (clear) {
-		csid->reg_update &= ~CSID_RUP_AUP_RDI(port_id);
-	} else {
-		csid->reg_update |= CSID_RUP_AUP_RDI(port_id);
+	u32 mask;
+
+	/*
+	 * The PIX line is not an RDI port: its shadow registers latch through
+	 * the PPP RUP/AUP bits, and using the RDI3 bits here silently dropped
+	 * every pixel-path update.
+	 */
+	if (port_id == VFE_LINE_PIX && csid->phy.pix_enabled)
+		mask = CSID_PPP_RUP_AUP;
+	else
+		mask = CSID_RUP_AUP_RDI(port_id);
+
+	if (clear)
+		csid->reg_update &= ~mask;
+	else {
+		csid->reg_update |= mask;
 		writel(csid->reg_update, csid->base + CSID_RUP_AUP_CMD);
 	}
 }
@@ -268,6 +429,15 @@ static void csid_subdev_reg_update(struct csid_device *csid, int port_id, bool c
 static irqreturn_t csid_isr(int irq, void *dev)
 {
 	struct csid_device *csid = dev;
+	u32 ppp_status = readl(csid->base + CSID_PPP_IRQ_STATUS);
+
+	if (ppp_status) {
+		writel(ppp_status, csid->base + CSID_PPP_IRQ_CLEAR);
+		dev_info_ratelimited(csid->camss->dev,
+				     "bringup csid%d PPP IRQ 0x%08x\n",
+				     csid->id, ppp_status);
+	}
+
 	u32 val, buf_done_val;
 	u8 reset_done;
 	int i;
@@ -312,6 +482,10 @@ static irqreturn_t csid_isr(int irq, void *dev)
 			}
 		}
 
+	if (csid_pix_output_enabled(csid) &&
+	    (buf_done_val & csid->res->pix_done_mask))
+		camss_pix_done(csid->camss, csid->id);
+
 	val = IRQ_CMD_CLEAR;
 	writel(val, csid->base + CSID_IRQ_CMD);
 
@@ -330,6 +504,7 @@ static irqreturn_t csid_isr(int irq, void *dev)
 static int csid_reset(struct csid_device *csid)
 {
 	unsigned long time;
+	u32 buf_done_mask = 0;
 	u32 val;
 	int i;
 
@@ -348,13 +523,17 @@ static int csid_reset(struct csid_device *csid)
 			writel(0, csid->base + CSID_CSI2_RDIN_IRQ_MASK(i));
 
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
-		if (csid->phy.en_vc & BIT(i)) {
-			writel(BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i),
-			       csid->base + CSID_BUF_DONE_IRQ_CLEAR);
-			writel(IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
-			writel(BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i),
-			       csid->base + CSID_BUF_DONE_IRQ_MASK);
-		}
+		if (csid->phy.en_vc & BIT(i))
+			buf_done_mask |= BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i);
+
+	if (csid_pix_output_enabled(csid))
+		buf_done_mask |= csid->res->pix_done_mask;
+
+	if (buf_done_mask) {
+		writel(buf_done_mask, csid->base + CSID_BUF_DONE_IRQ_CLEAR);
+		writel(IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
+		writel(buf_done_mask, csid->base + CSID_BUF_DONE_IRQ_MASK);
+	}
 
 	/* preserve registers */
 	val = RST_LOCATION | RST_MODE;

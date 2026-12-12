@@ -183,6 +183,12 @@ struct dpu_crtc {
 	struct dpu_core_perf_params cur_perf;
 
 	struct dpu_crtc_smmu_state_data smmu_state;
+
+	/* Last HDR (PQ) state programmed into the DSPP gamma blocks */
+	bool hdr_pq;
+	u32 hdr_peak_nits;
+	int hdr_peak_override;
+	int hdr_scale_override;
 };
 
 #define to_dpu_crtc(x) container_of(x, struct dpu_crtc, base)
@@ -225,6 +231,10 @@ struct dpu_crtc_state {
 
 	enum dpu_crtc_crc_source crc_source;
 	int crc_frame_skip_count;
+
+	/* HDR (PQ) output derived from the connector's HDR metadata */
+	bool hdr_pq;
+	u32 hdr_peak_nits;
 };
 
 #define to_dpu_crtc_state(x) \

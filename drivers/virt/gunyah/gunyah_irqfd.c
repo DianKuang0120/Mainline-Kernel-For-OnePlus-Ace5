@@ -30,11 +30,22 @@ static int irqfd_wakeup(wait_queue_entry_t *wait, unsigned int mode, int sync, v
 {
 	struct gh_irqfd *irqfd = container_of(wait, struct gh_irqfd, wait);
 	__poll_t flags = key_to_poll(key);
+	struct gh_resource *ghrsc;
+	u64 cnt;
 	int ret = 0;
 
 	if (flags & EPOLLIN) {
-		if (irqfd->ghrsc) {
-			ret = gh_hypercall_bell_send(irqfd->ghrsc->capid, 1, NULL);
+		/*
+		 * Consume the eventfd signal like KVM does: eventfd_poll()
+		 * reports EPOLLIN for as long as the counter is non-zero, so
+		 * without reading it out every level-triggered write would
+		 * keep the file readable and re-inject the interrupt.
+		 */
+		eventfd_ctx_do_read(irqfd->ctx, &cnt);
+
+		ghrsc = READ_ONCE(irqfd->ghrsc);
+		if (ghrsc) {
+			ret = gh_hypercall_bell_send(ghrsc->capid, 1, NULL);
 			if (ret)
 				pr_err_ratelimited("Failed to inject interrupt %d: %d\n",
 						irqfd->ticket.label, ret);
@@ -63,7 +74,7 @@ static bool gh_irqfd_populate(struct gh_vm_resource_ticket *ticket, struct gh_re
 		return false;
 	}
 
-	irqfd->ghrsc = ghrsc;
+	WRITE_ONCE(irqfd->ghrsc, ghrsc);
 	if (irqfd->level) {
 		/* Configure the bell to trigger when bit 0 is asserted (see
 		 * irq_wakeup) and for bell to automatically clear bit 0 once
@@ -87,6 +98,7 @@ static void gh_irqfd_unpopulate(struct gh_vm_resource_ticket *ticket, struct gh_
 	u64 cnt;
 
 	eventfd_ctx_remove_wait_queue(irqfd->ctx, &irqfd->wait, &cnt);
+	WRITE_ONCE(irqfd->ghrsc, NULL);
 }
 
 static long gh_irqfd_bind(struct gh_vm_function_instance *f)
@@ -157,6 +169,7 @@ static void gh_irqfd_unbind(struct gh_vm_function_instance *f)
 {
 	struct gh_irqfd *irqfd = f->data;
 
+	/* Stop the wakeup callback before the eventfd goes away */
 	gh_vm_remove_resource_ticket(irqfd->f->ghvm, &irqfd->ticket);
 	eventfd_ctx_put(irqfd->ctx);
 	kfree(irqfd);

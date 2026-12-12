@@ -15,31 +15,12 @@
 #include <linux/wait.h>
 
 #include "vm_mgr.h"
+#include "vm_mgr_trace.h"
 
 #include <uapi/linux/gunyah.h>
 
 #define MAX_VCPU_NAME		20 /* gh-vcpu:u32_max+NUL */
 
-struct gh_vcpu {
-	struct gh_vm_function_instance *f;
-	struct gh_resource *rsc;
-	struct mutex run_lock;
-	/* Track why vcpu_run left last time around. */
-	enum {
-		GH_VCPU_UNKNOWN = 0,
-		GH_VCPU_READY,
-		GH_VCPU_MMIO_READ,
-		GH_VCPU_SYSTEM_DOWN,
-	} state;
-	u8 mmio_read_len;
-	struct gh_vcpu_run *vcpu_run;
-	struct completion ready;
-	struct gh_vm *ghvm;
-
-	struct notifier_block nb;
-	struct gh_vm_resource_ticket ticket;
-	struct kref kref;
-};
 
 static void vcpu_release(struct kref *kref)
 {
@@ -61,7 +42,8 @@ static irqreturn_t gh_vcpu_irq_handler(int irq, void *data)
 }
 
 static bool gh_handle_mmio(struct gh_vcpu *vcpu,
-				struct gh_hypercall_vcpu_run_resp *vcpu_run_resp)
+				struct gh_hypercall_vcpu_run_resp *vcpu_run_resp,
+				u64 *state_data)
 {
 	int ret = 0;
 	u64 addr = vcpu_run_resp->state_data[0],
@@ -72,6 +54,16 @@ static bool gh_handle_mmio(struct gh_vcpu *vcpu,
 		len = sizeof(u64);
 
 	if (vcpu_run_resp->state == GH_VCPU_ADDRSPACE_VMMIO_READ) {
+		/* Try internal handlers first */
+		data = 0;
+		ret = gh_vm_mmio_read(vcpu->f->ghvm, addr, len, &data);
+		if (!ret) {
+			trace_gh_mmio(vcpu->ghvm->vmid, addr, len, false, true);
+			/* Hand the value to the vCPU on the next gh_vcpu_run() */
+			state_data[0] = data;
+			return true;
+		}
+
 		vcpu->vcpu_run->mmio.is_write = 0;
 		/* Record that we need to give vCPU user's supplied value next gh_vcpu_run() */
 		vcpu->state = GH_VCPU_MMIO_READ;
@@ -79,13 +71,18 @@ static bool gh_handle_mmio(struct gh_vcpu *vcpu,
 	} else { /* GH_VCPU_ADDRSPACE_VMMIO_WRITE */
 		/* Try internal handlers first */
 		ret = gh_vm_mmio_write(vcpu->f->ghvm, addr, len, data);
-		if (!ret)
+		if (!ret) {
+			trace_gh_mmio(vcpu->ghvm->vmid, addr, len, true, true);
 			return true;
+		}
 
 		/* Give userspace the info */
 		vcpu->vcpu_run->mmio.is_write = 1;
 		memcpy(vcpu->vcpu_run->mmio.data, &data, len);
 	}
+
+	trace_gh_mmio(vcpu->ghvm->vmid, addr, len,
+		      vcpu_run_resp->state == GH_VCPU_ADDRSPACE_VMMIO_WRITE, false);
 
 	vcpu->vcpu_run->mmio.phys_addr = addr;
 	vcpu->vcpu_run->mmio.len = len;
@@ -153,10 +150,18 @@ static int gh_vcpu_run(struct gh_vcpu *vcpu)
 	struct gh_hypercall_vcpu_run_resp vcpu_run_resp;
 	u64 state_data[3] = { 0 };
 	enum gh_error gh_error;
+	unsigned int retries = 0;
 	int ret = 0;
 
 	if (!vcpu->f)
 		return -ENODEV;
+
+	/*
+	 * The vCPU maps the VM's memory through this task's mm, which must be
+	 * the one that created the VM.
+	 */
+	if (current->mm != vcpu->ghvm->mm)
+		return -EPERM;
 
 	if (mutex_lock_interruptible(&vcpu->run_lock))
 		return -ERESTARTSYS;
@@ -195,15 +200,23 @@ static int gh_vcpu_run(struct gh_vcpu *vcpu)
 			goto out;
 		}
 
+		atomic64_inc(&vcpu->stats.run);
+		trace_gh_vcpu_run_enter(vcpu->ghvm->vmid, vcpu->ticket.label);
 		gh_error = gh_hypercall_vcpu_run(vcpu->rsc->capid, state_data, &vcpu_run_resp);
+		trace_gh_vcpu_run_exit(vcpu->ghvm->vmid, vcpu->ticket.label,
+				       gh_error == GH_ERROR_OK ? vcpu_run_resp.state : U64_MAX,
+				       gh_error);
 		memset(state_data, 0, sizeof(state_data));
 		if (gh_error == GH_ERROR_OK) {
+			retries = 0;
 			switch (vcpu_run_resp.state) {
 			case GH_VCPU_STATE_READY:
+				atomic64_inc(&vcpu->stats.ready);
 				if (need_resched())
 					schedule();
 				break;
 			case GH_VCPU_STATE_POWERED_OFF:
+				atomic64_inc(&vcpu->stats.powered_off);
 				/* vcpu might be off because the VM is shut down.
 				 * If so, it won't ever run again: exit back to user
 				 */
@@ -214,13 +227,23 @@ static int gh_vcpu_run(struct gh_vcpu *vcpu)
 				 */
 				fallthrough;
 			case GH_VCPU_STATE_EXPECTS_WAKEUP:
+				atomic64_inc(&vcpu->stats.expects_wakeup);
 				ret = wait_for_completion_interruptible(&vcpu->ready);
-				/* reinitialize completion before next hypercall. If we reinitialize
-				 * after the hypercall, interrupt may have already come before
-				 * re-initializing the completion and then end up waiting for
-				 * event that already happened.
+				/*
+				 * Reset the completion *after* every wait and before the next
+				 * hypercall, but only when this wait consumed the wakeup.
+				 *
+				 * A wakeup that arrives while the vCPU is running lives in the
+				 * completion's counter and is what makes the next wait return
+				 * immediately. Reinitialising unconditionally would erase it and
+				 * leave the vCPU asleep until some later doorbell that may never
+				 * come -- the guest simply stops. When the wait was interrupted by
+				 * a signal instead, nothing was consumed, so the counter is left
+				 * alone and the wakeup stays pending for a run that may still
+				 * happen.
 				 */
-				reinit_completion(&vcpu->ready);
+				if (!ret)
+					reinit_completion(&vcpu->ready);
 				/* Check system status again. Completion might've
 				 * come from gh_vcpu_rm_notification
 				 */
@@ -228,22 +251,52 @@ static int gh_vcpu_run(struct gh_vcpu *vcpu)
 					goto out;
 				break;
 			case GH_VCPU_STATE_BLOCKED:
-				schedule();
+				atomic64_inc(&vcpu->stats.blocked);
+				/*
+				 * The vCPU is parked in EL2; yield only if this
+				 * task actually needs to be rescheduled.  An
+				 * unconditional schedule() on every BLOCKED trap
+				 * adds a context switch per guest IO event.
+				 */
+				if (need_resched())
+					schedule();
 				break;
 			case GH_VCPU_ADDRSPACE_VMMIO_READ:
+				atomic64_inc(&vcpu->stats.mmio_read);
+				if (!gh_handle_mmio(vcpu, &vcpu_run_resp, state_data))
+					goto out;
+				break;
 			case GH_VCPU_ADDRSPACE_VMMIO_WRITE:
-				if (!gh_handle_mmio(vcpu, &vcpu_run_resp))
+				atomic64_inc(&vcpu->stats.mmio_write);
+				if (!gh_handle_mmio(vcpu, &vcpu_run_resp, state_data))
 					goto out;
 				break;
 			default:
+				atomic64_inc(&vcpu->stats.unknown);
 				pr_warn_ratelimited("Unknown vCPU state: %llx\n",
 							vcpu_run_resp.sized_state);
-				schedule();
-				break;
+				/*
+				 * The vCPU state is not one this driver knows how
+				 * to resume; scheduling again would spin here
+				 * forever if the state is stuck.  Bail out and
+				 * let userspace decide what to do.
+				 */
+				ret = -EINVAL;
+				goto out;
 			}
 		} else if (gh_error == GH_ERROR_RETRY) {
-			schedule();
+			/*
+			 * Retry is usually transient; spin briefly instead of
+			 * paying for a full context switch on every one.  Fall
+			 * back to sleeping if the hypervisor keeps asking.
+			 */
+			atomic64_inc(&vcpu->stats.retry);
+			if (++retries < 8)
+				cpu_relax();
+			else
+				schedule();
 		} else {
+			atomic64_inc(&vcpu->stats.error);
 			ret = gh_error_remap(gh_error);
 		}
 	}
@@ -287,11 +340,12 @@ static int gh_vcpu_release(struct inode *inode, struct file *filp)
 static vm_fault_t gh_vcpu_fault(struct vm_fault *vmf)
 {
 	struct gh_vcpu *vcpu = vmf->vma->vm_file->private_data;
-	struct page *page = NULL;
+	struct page *page;
 
-	if (vmf->pgoff == 0)
-		page = virt_to_page(vcpu->vcpu_run);
+	if (vmf->pgoff != 0)
+		return VM_FAULT_SIGBUS;
 
+	page = virt_to_page(vcpu->vcpu_run);
 	get_page(page);
 	vmf->page = page;
 	return 0;
@@ -333,10 +387,18 @@ static bool gh_vcpu_populate(struct gh_vm_resource_ticket *ticket, struct gh_res
 
 	ret = request_irq(vcpu->rsc->irq, gh_vcpu_irq_handler, IRQF_TRIGGER_RISING, "gh_vcpu",
 			vcpu);
-	if (ret)
+	if (ret) {
 		pr_warn("Failed to request vcpu irq %d: %d", vcpu->rsc->irq, ret);
+		vcpu->rsc = NULL;
+		goto out;
+	}
 
-	enable_irq_wake(vcpu->rsc->irq);
+	ret = enable_irq_wake(vcpu->rsc->irq);
+	if (ret)
+		pr_warn("Failed to enable wakeup for vcpu irq %d: %d", vcpu->rsc->irq, ret);
+
+	/* enable_irq_wake() failure is not fatal for the vCPU. */
+	ret = 0;
 
 out:
 	mutex_unlock(&vcpu->run_lock);
@@ -351,8 +413,10 @@ static void gh_vcpu_unpopulate(struct gh_vm_resource_ticket *ticket,
 	vcpu->vcpu_run->immediate_exit = true;
 	complete_all(&vcpu->ready);
 	mutex_lock(&vcpu->run_lock);
-	free_irq(vcpu->rsc->irq, vcpu);
-	vcpu->rsc = NULL;
+	if (vcpu->rsc) {
+		free_irq(vcpu->rsc->irq, vcpu);
+		vcpu->rsc = NULL;
+	}
 	mutex_unlock(&vcpu->run_lock);
 }
 
@@ -400,6 +464,7 @@ static long gh_vcpu_bind(struct gh_vm_function_instance *f)
 		goto err_remove_resource_ticket;
 	}
 	vcpu->ghvm = f->ghvm;
+	INIT_LIST_HEAD(&vcpu->vm_list);
 
 	vcpu->nb.notifier_call = gh_vcpu_rm_notification;
 	/* Ensure we run after the vm_mgr handles the notification and does
@@ -427,6 +492,10 @@ static long gh_vcpu_bind(struct gh_vm_function_instance *f)
 
 	fd_install(fd, file);
 
+	mutex_lock(&vcpu->ghvm->vcpus_lock);
+	list_add_tail(&vcpu->vm_list, &vcpu->ghvm->vcpus);
+	mutex_unlock(&vcpu->ghvm->vcpus_lock);
+
 	return fd;
 err_put_fd:
 	put_unused_fd(fd);
@@ -447,9 +516,23 @@ static void gh_vcpu_unbind(struct gh_vm_function_instance *f)
 {
 	struct gh_vcpu *vcpu = f->data;
 
+	mutex_lock(&vcpu->ghvm->vcpus_lock);
+	list_del_init(&vcpu->vm_list);
+	mutex_unlock(&vcpu->ghvm->vcpus_lock);
+
 	gh_rm_notifier_unregister(f->rm, &vcpu->nb);
 	gh_vm_remove_resource_ticket(vcpu->f->ghvm, &vcpu->ticket);
+
+	/*
+	 * gh_handle_mmio() dereferences vcpu->f under run_lock while it tries
+	 * the in-kernel MMIO handlers, so clear it with the lock held to make
+	 * sure no ioctl is in the middle of an access.  This cannot race with
+	 * the caller's own run: unbind runs from the function removal path,
+	 * which is serialized against ioctls by fn_lock.
+	 */
+	mutex_lock(&vcpu->run_lock);
 	vcpu->f = NULL;
+	mutex_unlock(&vcpu->run_lock);
 
 	kref_put(&vcpu->kref, vcpu_release);
 }

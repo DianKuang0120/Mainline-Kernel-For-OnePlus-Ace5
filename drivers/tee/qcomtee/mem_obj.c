@@ -6,6 +6,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/mm.h>
 
 #include "qcomtee.h"
@@ -35,6 +36,9 @@
 struct qcomtee_mem_object {
 	struct qcomtee_object object;
 	struct tee_shm *shm;
+	/* TZ memory object alternative to tee_shm (for large firmware). */
+	struct qcom_tzmem_pool *tzmem_pool;
+	void *tzmem_base;
 	/* QTEE requires these felids to be page aligned. */
 	phys_addr_t paddr; /* Physical address of range. */
 	size_t size; /* Size of the range. */
@@ -64,8 +68,13 @@ static void qcomtee_mem_object_release(struct qcomtee_object *object)
 {
 	struct qcomtee_mem_object *mem_object = to_qcomtee_mem_object(object);
 
-	/* Matching get is in qcomtee_memobj_param_to_object(). */
-	tee_shm_put(mem_object->shm);
+	if (mem_object->shm) {
+		/* Matching get is in qcomtee_memobj_param_to_object(). */
+		tee_shm_put(mem_object->shm);
+	} else {
+		qcom_tzmem_free(mem_object->tzmem_base);
+		qcom_tzmem_pool_free(mem_object->tzmem_pool);
+	}
 	kfree(mem_object);
 }
 
@@ -119,6 +128,68 @@ int qcomtee_memobj_param_to_object(struct qcomtee_object **object,
 	return 0;
 }
 
+/*
+ * qcomtee_memobj_tzmem_init() - create a memory object from a TZ memory pool.
+ * The object owns @base and @pool; @aligned is the (possibly 4M-aligned)
+ * image within it and @size is the image length exposed to QTEE.
+ */
+int qcomtee_memobj_tzmem_init(struct qcomtee_object **object,
+			      struct qcom_tzmem_pool *pool,
+			      void *base, void *aligned, size_t size)
+{
+	struct qcomtee_mem_object *mem_object __free(kfree) =
+		kzalloc_obj(*mem_object);
+	int err;
+
+	if (!mem_object)
+		return -ENOMEM;
+
+	err = qcomtee_object_user_init(&mem_object->object,
+				       QCOMTEE_OBJECT_TYPE_CB,
+				       &qcomtee_mem_object_ops, "tzmem-%zu",
+				       size);
+	if (err)
+		return err;
+
+	mem_object->paddr = qcom_tzmem_to_phys(aligned);
+	mem_object->size = size;
+	mem_object->tzmem_pool = pool;
+	mem_object->tzmem_base = base;
+
+	/* The tzmem pool already registered the whole area with the SHM
+	 * bridge (qcom_tzmem_pool_add_memory -> qcom_tzmem_init_area), so the
+	 * exposed image range is already reachable by QTEE. */
+
+	*object = &no_free_ptr(mem_object)->object;
+	return 0;
+}
+
+/* Create a memory object that owns one reference to @shm. */
+int qcomtee_memobj_shm_init(struct qcomtee_object **object,
+			    struct tee_shm *shm)
+{
+	struct qcomtee_mem_object *mem_object __free(kfree) =
+		kzalloc_obj(*mem_object);
+	int err;
+
+	if (!mem_object)
+		return -ENOMEM;
+
+	err = qcomtee_object_user_init(&mem_object->object,
+				       QCOMTEE_OBJECT_TYPE_CB,
+				       &qcomtee_mem_object_ops, "tee-shm-%d",
+				       shm->id);
+	if (err)
+		return err;
+
+	mem_object->paddr = shm->paddr;
+	mem_object->size = shm->size;
+	mem_object->shm = shm;
+	*object = &no_free_ptr(mem_object)->object;
+
+	return 0;
+}
+
 /* Reverse what qcomtee_memobj_param_to_object() does. */
 int qcomtee_memobj_param_from_object(struct tee_param *param,
 				     struct qcomtee_object *object,
@@ -128,7 +199,7 @@ int qcomtee_memobj_param_from_object(struct tee_param *param,
 
 	mem_object = to_qcomtee_mem_object(object);
 	/* Sure if the memobj is in a same context it is originated from. */
-	if (mem_object->shm->ctx != ctx)
+	if (!mem_object->shm || mem_object->shm->ctx != ctx)
 		return -EINVAL;
 
 	param->u.objref.id = mem_object->shm->id;

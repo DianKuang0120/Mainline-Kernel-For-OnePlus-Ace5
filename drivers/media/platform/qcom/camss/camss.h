@@ -177,7 +177,16 @@ int camss_vfe_get(struct camss *camss, int id);
 void camss_vfe_put(struct camss *camss, int id);
 void camss_delete(struct camss *camss);
 void camss_buf_done(struct camss *camss, int hw_id, int port_id);
+void camss_pix_done(struct camss *camss, int hw_id);
 void camss_reg_update(struct camss *camss, int hw_id,
 		      int port_id, bool is_clear);
+
+/*
+ * Experimental switches for the SM8650 PIX path.  Both default to the safe
+ * state: PIX streaming stays refused and the CSID wrapper keeps the driver's
+ * direct-IFE route value.
+ */
+extern bool camss_pix_enable;
+extern int camss_csid_route;
 
 #endif /* QC_MSM_CAMSS_H */

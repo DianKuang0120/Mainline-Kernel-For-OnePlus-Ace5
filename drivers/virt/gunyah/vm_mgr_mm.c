@@ -6,29 +6,35 @@
 #define pr_fmt(fmt) "gh_vm_mgr: " fmt
 
 #include <linux/gunyah_rsc_mgr.h>
+#include <linux/interval_tree.h>
 #include <linux/mm.h>
 
 #include <uapi/linux/gunyah.h>
 
 #include "vm_mgr.h"
 
+/*
+ * Two pages may be covered by one memory entry only when they are physically
+ * adjacent, which is what the resource manager means by a single entry.
+ */
 static bool pages_are_mergeable(struct page *a, struct page *b)
 {
 	return page_to_pfn(a) + 1 == page_to_pfn(b);
 }
 
-static bool gh_vm_mem_overlap(struct gh_vm_mem *a, u64 addr, u64 size)
+static bool gh_vm_mem_contains(struct gh_vm_mem *m, u64 addr, u64 size)
 {
-	u64 a_end = a->guest_phys_addr + (a->npages << PAGE_SHIFT);
-	u64 end = addr + size;
+	u64 m_end = m->guest_phys_addr + (m->npages << PAGE_SHIFT);
 
-	return a->guest_phys_addr < end && addr < a_end;
+	return addr >= m->guest_phys_addr && addr + size <= m_end;
 }
 
 static struct gh_vm_mem *__gh_vm_mem_find_by_label(struct gh_vm *ghvm, u32 label)
 	__must_hold(&ghvm->mm_lock)
 {
 	struct gh_vm_mem *mapping;
+
+	lockdep_assert_held(&ghvm->mm_lock);
 
 	list_for_each_entry(mapping, &ghvm->memory_mappings, list)
 		if (mapping->parcel.label == label)
@@ -37,10 +43,34 @@ static struct gh_vm_mem *__gh_vm_mem_find_by_label(struct gh_vm *ghvm, u32 label
 	return NULL;
 }
 
+/*
+ * Returning a mapping only when it fully contains [addr, addr+size) rules out
+ * callers silently getting a parcel that only overlaps what they asked for.
+ */
+static struct gh_vm_mem *__gh_vm_mem_find_by_range(struct gh_vm *ghvm, u64 addr, u64 size)
+	__must_hold(&ghvm->mm_lock)
+{
+	struct interval_tree_node *node;
+
+	lockdep_assert_held(&ghvm->mm_lock);
+
+	for (node = interval_tree_iter_first(&ghvm->memory_tree, addr, addr + size - 1);
+	     node; node = interval_tree_iter_next(node, addr, addr + size - 1)) {
+		struct gh_vm_mem *m = container_of(node, struct gh_vm_mem, interval);
+
+		if (gh_vm_mem_contains(m, addr, size))
+			return m;
+	}
+
+	return NULL;
+}
+
 static void gh_vm_mem_reclaim_mapping(struct gh_vm *ghvm, struct gh_vm_mem *mapping)
 	__must_hold(&ghvm->mm_lock)
 {
 	int ret = 0;
+
+	lockdep_assert_held(&ghvm->mm_lock);
 
 	if (mapping->parcel.mem_handle != GH_MEM_HANDLE_INVAL) {
 		ret = gh_rm_mem_reclaim(ghvm->rm, &mapping->parcel);
@@ -58,6 +88,7 @@ static void gh_vm_mem_reclaim_mapping(struct gh_vm *ghvm, struct gh_vm_mem *mapp
 	kfree(mapping->parcel.acl_entries);
 	kvfree(mapping->parcel.mem_entries);
 
+	interval_tree_remove(&mapping->interval, &ghvm->memory_tree);
 	list_del(&mapping->list);
 }
 
@@ -79,25 +110,19 @@ struct gh_vm_mem *gh_vm_mem_find_by_addr(struct gh_vm *ghvm, u64 guest_phys_addr
 {
 	struct gh_vm_mem *mapping;
 
-	if (overflows_type(guest_phys_addr + size, u64))
+	if (!size || overflows_type(guest_phys_addr + size, u64))
 		return NULL;
 
 	mutex_lock(&ghvm->mm_lock);
-
-	list_for_each_entry(mapping, &ghvm->memory_mappings, list) {
-		if (gh_vm_mem_overlap(mapping, guest_phys_addr, size))
-			goto unlock;
-	}
-
-	mapping = NULL;
-unlock:
+	mapping = __gh_vm_mem_find_by_range(ghvm, guest_phys_addr, size);
 	mutex_unlock(&ghvm->mm_lock);
+
 	return mapping;
 }
 
 int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *region, bool lend)
 {
-	struct gh_vm_mem *mapping, *tmp_mapping;
+	struct gh_vm_mem *mapping;
 	struct page *curr_page, *prev_page;
 	struct gh_rm_mem_parcel *parcel;
 	int i, j, pinned, ret = 0;
@@ -123,12 +148,10 @@ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *regio
 		goto unlock;
 	}
 
-	list_for_each_entry(tmp_mapping, &ghvm->memory_mappings, list) {
-		if (gh_vm_mem_overlap(tmp_mapping, region->guest_phys_addr,
-					region->memory_size)) {
-			ret = -EEXIST;
-			goto unlock;
-		}
+	if (interval_tree_iter_first(&ghvm->memory_tree, region->guest_phys_addr,
+				     region->guest_phys_addr + region->memory_size - 1)) {
+		ret = -EEXIST;
+		goto unlock;
 	}
 
 	mapping = kzalloc(sizeof(*mapping), GFP_KERNEL_ACCOUNT);
@@ -145,8 +168,14 @@ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *regio
 	parcel->mem_type = GH_RM_MEM_TYPE_NORMAL;
 
 	ret = account_locked_vm(ghvm->mm, mapping->npages, true);
-	if (ret)
+	if (ret) {
+		dev_warn_ratelimited(ghvm->parent,
+				 "Cannot lock %lu pages (%llu MiB) for label %u: %d; check RLIMIT_MEMLOCK\n",
+				 mapping->npages,
+				 ((u64)mapping->npages << PAGE_SHIFT) / SZ_1M,
+				 region->label, ret);
 		goto free_mapping;
+	}
 
 	/*
 	 * Large guests can require hundreds of KiB just for the pinned-page
@@ -156,22 +185,40 @@ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *regio
 				  GFP_KERNEL_ACCOUNT);
 	if (!mapping->pages) {
 		ret = -ENOMEM;
-		mapping->npages = 0; /* update npages for reclaim */
 		goto unlock_pages;
 	}
 
+	/*
+	 * A write-capable mapping must come from the fast path pinned for
+	 * write.  A read-only pin via the fast path can race with a
+	 * copy-on-write break and end up pointing at the old page, so fall back
+	 * to the slow path for it (same reasoning as KVM's hva_to_pfn_fast()).
+	 */
 	gup_flags = FOLL_LONGTERM;
-	if (region->flags & GH_MEM_ALLOW_WRITE)
+	if (region->flags & GH_MEM_ALLOW_WRITE) {
 		gup_flags |= FOLL_WRITE;
+		pinned = pin_user_pages_fast(region->userspace_addr, mapping->npages,
+					     gup_flags, mapping->pages);
+	} else {
+		pinned = pin_user_pages_unlocked(region->userspace_addr, mapping->npages,
+						 mapping->pages, gup_flags);
+	}
 
-	pinned = pin_user_pages_fast(region->userspace_addr, mapping->npages,
-					gup_flags, mapping->pages);
 	if (pinned < 0) {
 		ret = pinned;
-		goto free_pages;
+		dev_warn_ratelimited(ghvm->parent,
+				 "Failed to pin %lu pages (%llu MiB) at %#llx for label %u: %d\n",
+				 mapping->npages,
+				 ((u64)mapping->npages << PAGE_SHIFT) / SZ_1M,
+				 (u64)region->userspace_addr, region->label, ret);
+		goto unlock_pages;
 	} else if (pinned != mapping->npages) {
 		ret = -EFAULT;
-		mapping->npages = pinned; /* update npages for reclaim */
+		dev_warn_ratelimited(ghvm->parent,
+				 "Pinned only %d of %lu pages (%llu MiB) at %#llx for label %u; large pages or fragmented memory?\n",
+				 pinned, mapping->npages,
+				 ((u64)mapping->npages << PAGE_SHIFT) / SZ_1M,
+				 (u64)region->userspace_addr, region->label);
 		goto unpin_pages;
 	}
 
@@ -206,8 +253,8 @@ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *regio
 
 		parcel->acl_entries[1].vmid = cpu_to_le16(vmid);
 		/* Host assumed to have all these permissions. Gunyah will not
-		* grant new permissions if host actually had less than RWX
-		*/
+		 * grant new permissions if host actually had less than RWX
+		 */
 		parcel->acl_entries[1].perms = GH_RM_ACL_R | GH_RM_ACL_W | GH_RM_ACL_X;
 	}
 
@@ -216,6 +263,13 @@ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *regio
 		if (!pages_are_mergeable(mapping->pages[i - 1], mapping->pages[i]))
 			parcel->n_mem_entries++;
 	}
+
+	/*
+	 * Remember it: the entry count is what the resource manager actually
+	 * limits, and it is invisible from userspace otherwise. Reporting it in
+	 * debugfs turns "the VM will not start" into a number that says why.
+	 */
+	mapping->n_mem_entries = parcel->n_mem_entries;
 
 	parcel->mem_entries = kvcalloc(parcel->n_mem_entries,
 				       sizeof(parcel->mem_entries[0]),
@@ -245,6 +299,10 @@ int gh_vm_mem_alloc(struct gh_vm *ghvm, struct gh_userspace_memory_region *regio
 	}
 	parcel->mem_entries[j].size = cpu_to_le64(entry_size);
 
+	mapping->interval.start = mapping->guest_phys_addr;
+	mapping->interval.last = mapping->guest_phys_addr +
+				 (mapping->npages << PAGE_SHIFT) - 1;
+	interval_tree_insert(&mapping->interval, &ghvm->memory_tree);
 	list_add(&mapping->list, &ghvm->memory_mappings);
 	mutex_unlock(&ghvm->mm_lock);
 	return 0;
@@ -252,7 +310,6 @@ free_acl:
 	kfree(parcel->acl_entries);
 unpin_pages:
 	unpin_user_pages(mapping->pages, pinned);
-free_pages:
 	kvfree(mapping->pages);
 unlock_pages:
 	account_locked_vm(ghvm->mm, mapping->npages, false);

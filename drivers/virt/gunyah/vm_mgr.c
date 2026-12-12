@@ -19,7 +19,44 @@
 
 #include "vm_mgr.h"
 
+#define CREATE_TRACE_POINTS
+#include "vm_mgr_trace.h"
+#undef CREATE_TRACE_POINTS
+
 static void gh_vm_free(struct work_struct *work);
+
+/*
+ * Releasing a VM means talking to the resource manager, which can sleep and can
+ * take seconds. On system_wq that work is frozen along with everything else
+ * when the system suspends, so a VM being torn down at exactly the wrong moment
+ * keeps its vmid and its memory until something else wakes the queue. A
+ * workqueue of its own, marked WQ_MEM_RECLAIM, is what the resource manager
+ * itself uses for notifications and what this path needs too.
+ */
+static struct workqueue_struct *gh_vm_free_wq;
+
+int gh_vm_free_wq_setup(void)
+{
+	if (gh_vm_free_wq)
+		return 0;
+	/*
+	 * WQ_UNBOUND, not per-CPU: releasing a VM is a slow, sleeping round trip to
+	 * the resource manager, and which CPU happens to queue it is irrelevant. A
+	 * per-CPU queue would also serialise releases behind whatever else that CPU
+	 * is doing, which is the opposite of what is wanted when the system is
+	 * already under memory pressure.
+	 */
+	gh_vm_free_wq = alloc_workqueue("gh_vm_free", WQ_MEM_RECLAIM | WQ_UNBOUND, 0);
+	return gh_vm_free_wq ? 0 : -ENOMEM;
+}
+
+void gh_vm_free_wq_teardown(void)
+{
+	if (gh_vm_free_wq) {
+		destroy_workqueue(gh_vm_free_wq);
+		gh_vm_free_wq = NULL;
+	}
+}
 
 static DEFINE_XARRAY(gh_vm_functions);
 
@@ -48,6 +85,8 @@ static struct gh_vm_function *gh_vm_get_function(u32 type)
 static void gh_vm_remove_function_instance(struct gh_vm_function_instance *inst)
 	__must_hold(&inst->ghvm->fn_lock)
 {
+	lockdep_assert_held(&inst->ghvm->fn_lock);
+
 	inst->fn->unbind(inst);
 	list_del(&inst->vm_list);
 	gh_vm_put_function(inst->fn);
@@ -130,40 +169,38 @@ static long gh_vm_rm_function_instance(struct gh_vm *ghvm, struct gh_fn_desc *f)
 	struct gh_vm_function_instance *inst, *iter;
 	void __user *user_argp;
 	void *argp;
-	long r = 0;
+	long r;
 
-	r = mutex_lock_interruptible(&ghvm->fn_lock);
-	if (r)
-		return r;
+	if (!f->arg_size)
+		return -EINVAL;
 
-	if (f->arg_size) {
-		argp = kzalloc(f->arg_size, GFP_KERNEL);
-		if (!argp) {
-			r = -ENOMEM;
-			goto out;
-		}
+	user_argp = u64_to_user_ptr(f->arg);
+	argp = kzalloc(f->arg_size, GFP_KERNEL);
+	if (!argp)
+		return -ENOMEM;
 
-		user_argp = u64_to_user_ptr(f->arg);
-		if (copy_from_user(argp, user_argp, f->arg_size)) {
-			r = -EFAULT;
-			kfree(argp);
-			goto out;
-		}
-
-		r = -ENOENT;
-		list_for_each_entry_safe(inst, iter, &ghvm->functions, vm_list) {
-			if (inst->fn->type == f->type &&
-				inst->fn->compare(inst, argp, f->arg_size)) {
-				gh_vm_remove_function_instance(inst);
-				r = 0;
-			}
-		}
-
+	if (copy_from_user(argp, user_argp, f->arg_size)) {
 		kfree(argp);
+		return -EFAULT;
 	}
 
-out:
+	r = mutex_lock_interruptible(&ghvm->fn_lock);
+	if (r) {
+		kfree(argp);
+		return r;
+	}
+
+	r = -ENOENT;
+	list_for_each_entry_safe(inst, iter, &ghvm->functions, vm_list) {
+		if (inst->fn->type == f->type && inst->fn->compare(inst, argp, f->arg_size)) {
+			gh_vm_remove_function_instance(inst);
+			r = 0;
+			break;
+		}
+	}
+
 	mutex_unlock(&ghvm->fn_lock);
+	kfree(argp);
 	return r;
 }
 
@@ -218,11 +255,13 @@ out:
 }
 EXPORT_SYMBOL_GPL(gh_vm_add_resource_ticket);
 
-void gh_vm_remove_resource_ticket(struct gh_vm *ghvm, struct gh_vm_resource_ticket *ticket)
+static void __gh_vm_remove_resource_ticket(struct gh_vm *ghvm, struct gh_vm_resource_ticket *ticket)
+	__must_hold(&ghvm->resources_lock)
 {
 	struct gh_resource *ghrsc, *iter;
 
-	mutex_lock(&ghvm->resources_lock);
+	lockdep_assert_held(&ghvm->resources_lock);
+
 	list_for_each_entry_safe(ghrsc, iter, &ticket->resources, list) {
 		ticket->unpopulate(ticket, ghrsc);
 		list_move(&ghrsc->list, &ghvm->resources);
@@ -230,6 +269,12 @@ void gh_vm_remove_resource_ticket(struct gh_vm *ghvm, struct gh_vm_resource_tick
 
 	module_put(ticket->owner);
 	list_del(&ticket->vm_list);
+}
+
+void gh_vm_remove_resource_ticket(struct gh_vm *ghvm, struct gh_vm_resource_ticket *ticket)
+{
+	mutex_lock(&ghvm->resources_lock);
+	__gh_vm_remove_resource_ticket(ghvm, ticket);
 	mutex_unlock(&ghvm->resources_lock);
 }
 EXPORT_SYMBOL_GPL(gh_vm_remove_resource_ticket);
@@ -267,15 +312,17 @@ static void gh_vm_clean_resources(struct gh_vm *ghvm)
 		dev_warn(ghvm->parent, "Dangling resource tickets:\n");
 		list_for_each_entry_safe(ticket, titer, &ghvm->resource_tickets, vm_list) {
 			dev_warn(ghvm->parent, "  %pS\n", ticket->populate);
-			gh_vm_remove_resource_ticket(ghvm, ticket);
+			__gh_vm_remove_resource_ticket(ghvm, ticket);
 		}
 	}
 
 	list_for_each_entry_safe(ghrsc, riter, &ghvm->resources, list) {
+		list_del(&ghrsc->list);
 		gh_rm_free_resource(ghrsc);
 	}
 	mutex_unlock(&ghvm->resources_lock);
 }
+
 
 static int _gh_vm_io_handler_compare(const struct rb_node *node, const struct rb_node *parent)
 {
@@ -285,6 +332,11 @@ static int _gh_vm_io_handler_compare(const struct rb_node *node, const struct rb
 	if (n->addr < p->addr)
 		return -1;
 	if (n->addr > p->addr)
+		return 1;
+	/* A range handler and an exact handler may share the same start address */
+	if (n->size < p->size)
+		return -1;
+	if (n->size > p->size)
 		return 1;
 	if ((n->len && !p->len) || (!n->len && p->len))
 		return 0;
@@ -298,6 +350,11 @@ static int _gh_vm_io_handler_compare(const struct rb_node *node, const struct rb
 	 * does.
 	 */
 	if (n->datamatch != p->datamatch)
+		return 0;
+	/* datamatch is meaningless without a length, comparing data here would
+	 * let two such handlers covering the same range both be inserted.
+	 */
+	if (!n->datamatch)
 		return 0;
 	if (n->data < p->data)
 		return -1;
@@ -323,17 +380,83 @@ static struct gh_vm_io_handler *gh_vm_mgr_find_io_hdlr(struct gh_vm *ghvm, u64 a
 {
 	struct gh_vm_io_handler key = {
 		.addr = addr,
-		.len = len,
+		.size = 0,
 		.datamatch = true,
 		.data = data,
 	};
+	struct gh_vm_io_handler *hdlr;
 	struct rb_node *node;
 
+	/* Exact match wins: a handler for this precise address and width. */
+	key.len = len;
 	node = rb_find(&key, &ghvm->mmio_handler_root, gh_vm_io_handler_find);
-	if (!node)
-		return NULL;
+	if (node)
+		return container_of(node, struct gh_vm_io_handler, node);
 
-	return container_of(node, struct gh_vm_io_handler, node);
+	/*
+	 * Otherwise look for a range handler.  Tree order is by @addr, and
+	 * ranges are short (a UART is 8 bytes), so walking backwards from the
+	 * insertion point is enough; stop as soon as the earlier entries are
+	 * all below @addr.
+	 */
+	for (node = rb_first(&ghvm->mmio_handler_root); node; node = rb_next(node)) {
+		hdlr = container_of(node, struct gh_vm_io_handler, node);
+		if (hdlr->addr > addr)
+			break;
+		if (hdlr->size && addr < hdlr->addr + hdlr->size)
+			return hdlr;
+	}
+
+	return NULL;
+}
+
+/*
+ * virtio-style devices write the same notification register over and over, so
+ * cache the last two lookups.  The cache is only trusted while the generation
+ * still matches: any handler add or remove bumps it, which invalidates every
+ * cached pointer before it can dangle.
+ */
+static struct gh_vm_io_handler *gh_vm_mgr_find_io_hdlr_cached(struct gh_vm *ghvm,
+							      u64 addr, u32 len, u64 data)
+{
+	struct gh_vm_mio_cache *slot;
+	struct gh_vm_io_handler *hdlr;
+	u32 i;
+
+	for (i = 0; i < ARRAY_SIZE(ghvm->mmio_cache); i++) {
+		slot = &ghvm->mmio_cache[i];
+		if (slot->generation != ghvm->mmio_generation || !slot->handler)
+			continue;
+		hdlr = slot->handler;
+		if (hdlr->size) {
+			if (addr < hdlr->addr || addr >= hdlr->addr + hdlr->size)
+				continue;
+		} else if (hdlr->addr != addr || hdlr->len != len) {
+			continue;
+		}
+		if (hdlr->datamatch && hdlr->data != data)
+			continue;
+		atomic64_inc(&ghvm->mmio_cache_hits);
+		return hdlr;
+	}
+
+	hdlr = gh_vm_mgr_find_io_hdlr(ghvm, addr, len, data);
+	if (hdlr) {
+		/*
+		 * Rotate rather than always filling the same slot: the previous
+		 * version could only ever hold two entries, and once both were
+		 * taken the same pair stayed resident however the working set
+		 * changed.
+		 */
+		slot = &ghvm->mmio_cache[ghvm->mmio_cache_next];
+		ghvm->mmio_cache_next = (ghvm->mmio_cache_next + 1) %
+					ARRAY_SIZE(ghvm->mmio_cache);
+		slot->handler = hdlr;
+		slot->generation = ghvm->mmio_generation;
+	}
+	atomic64_inc(&ghvm->mmio_cache_misses);
+
+	return hdlr;
 }
 
 int gh_vm_mmio_write(struct gh_vm *ghvm, u64 addr, u32 len, u64 data)
@@ -342,7 +465,7 @@ int gh_vm_mmio_write(struct gh_vm *ghvm, u64 addr, u32 len, u64 data)
 	int ret;
 
 	down_read(&ghvm->mmio_handler_lock);
-	io_hdlr = gh_vm_mgr_find_io_hdlr(ghvm, addr, len, data);
+	io_hdlr = gh_vm_mgr_find_io_hdlr_cached(ghvm, addr, len, data);
 	if (!io_hdlr || !io_hdlr->ops || !io_hdlr->ops->write) {
 		ret = -ENODEV;
 		goto out;
@@ -356,15 +479,52 @@ out:
 }
 EXPORT_SYMBOL_GPL(gh_vm_mmio_write);
 
+int gh_vm_mmio_read(struct gh_vm *ghvm, u64 addr, u32 len, u64 *data)
+{
+	struct gh_vm_io_handler *io_hdlr;
+	int ret;
+
+	down_read(&ghvm->mmio_handler_lock);
+	io_hdlr = gh_vm_mgr_find_io_hdlr_cached(ghvm, addr, len, 0);
+	if (!io_hdlr || !io_hdlr->ops || !io_hdlr->ops->read) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	ret = io_hdlr->ops->read(io_hdlr, addr, len, data);
+
+out:
+	up_read(&ghvm->mmio_handler_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(gh_vm_mmio_read);
+
 int gh_vm_add_io_handler(struct gh_vm *ghvm, struct gh_vm_io_handler *io_hdlr)
 {
+	struct gh_vm_io_handler *iter;
 	struct rb_node *found;
 
 	if (io_hdlr->datamatch && (!io_hdlr->len || io_hdlr->len > sizeof(io_hdlr->data)))
 		return -EINVAL;
 
 	down_write(&ghvm->mmio_handler_lock);
+
+	/* A range handler must not shadow an existing entry */
+	if (io_hdlr->size) {
+		for (found = rb_first(&ghvm->mmio_handler_root); found; found = rb_next(found)) {
+			iter = container_of(found, struct gh_vm_io_handler, node);
+			if (iter->addr >= io_hdlr->addr + io_hdlr->size)
+				break;
+			if (iter->addr + iter->size > io_hdlr->addr) {
+				up_write(&ghvm->mmio_handler_lock);
+				return -EEXIST;
+			}
+		}
+	}
+
 	found = rb_find_add(&io_hdlr->node, &ghvm->mmio_handler_root, gh_vm_io_handler_compare);
+	if (!found)
+		ghvm->mmio_generation++;
 	up_write(&ghvm->mmio_handler_lock);
 
 	return found ? -EEXIST : 0;
@@ -375,9 +535,53 @@ void gh_vm_remove_io_handler(struct gh_vm *ghvm, struct gh_vm_io_handler *io_hdl
 {
 	down_write(&ghvm->mmio_handler_lock);
 	rb_erase(&io_hdlr->node, &ghvm->mmio_handler_root);
+	/* Any cached pointer to this handler must be dropped before it is freed */
+	ghvm->mmio_generation++;
 	up_write(&ghvm->mmio_handler_lock);
 }
 EXPORT_SYMBOL_GPL(gh_vm_remove_io_handler);
+
+/*
+ * Every VM status transition goes through here so the state machine stays
+ * auditable.  The RM drives most of the transitions, but the driver owns
+ * several itself (LOAD/READY/RUNNING/INIT_FAILED), and a bogus transition is
+ * how waits end up hanging forever -- see the RESET_FAILED handling below.
+ */
+static void __gh_vm_set_status(struct gh_vm *ghvm, enum gh_rm_vm_status status)
+	__must_hold(&ghvm->status_lock)
+{
+	int from = ghvm->vm_status;
+
+	lockdep_assert_held_write(&ghvm->status_lock);
+
+	/*
+	 * RESET and RESET_FAILED may be re-delivered if the RM retries, and
+	 * EXITED can follow a reset that raced with the VM stopping, so those
+	 * repeats are harmless.  Anything else re-entering the same state means
+	 * a lost transition somewhere.
+	 */
+	if (ghvm->vm_status == status) {
+		if (status != GH_RM_VM_STATUS_RESET &&
+		    status != GH_RM_VM_STATUS_RESET_FAILED &&
+		    status != GH_RM_VM_STATUS_EXITED)
+			WARN_ONCE(1, "gh_vm: redundant VM %u status %d\n",
+				  ghvm->vmid, status);
+		return;
+	}
+
+	ghvm->vm_status = status;
+
+	/* Only log transitions that are not part of the normal life cycle */
+	switch (status) {
+	case GH_RM_VM_STATUS_INIT_FAILED:
+	case GH_RM_VM_STATUS_EXITED:
+	case GH_RM_VM_STATUS_RESET_FAILED:
+		dev_dbg(ghvm->parent, "VM %u: %d -> %d\n", ghvm->vmid, from, status);
+		break;
+	default:
+		break;
+	}
+}
 
 static int gh_vm_rm_notification_status(struct gh_vm *ghvm, void *data)
 {
@@ -387,11 +591,18 @@ static int gh_vm_rm_notification_status(struct gh_vm *ghvm, void *data)
 		return NOTIFY_OK;
 
 	/* All other state transitions are synchronous to a corresponding RM call */
-	if (payload->vm_status == GH_RM_VM_STATUS_RESET) {
+	switch (payload->vm_status) {
+	case GH_RM_VM_STATUS_RESET_FAILED:
+		dev_warn(ghvm->parent, "VM %u failed to reset\n", ghvm->vmid);
+		fallthrough;
+	case GH_RM_VM_STATUS_RESET:
 		down_write(&ghvm->status_lock);
-		ghvm->vm_status = payload->vm_status;
+		__gh_vm_set_status(ghvm, payload->vm_status);
 		up_write(&ghvm->status_lock);
 		wake_up(&ghvm->vm_status_wait);
+		break;
+	default:
+		break;
 	}
 
 	return NOTIFY_DONE;
@@ -405,11 +616,11 @@ static int gh_vm_rm_notification_exited(struct gh_vm *ghvm, void *data)
 		return NOTIFY_OK;
 
 	down_write(&ghvm->status_lock);
-	ghvm->vm_status = GH_RM_VM_STATUS_EXITED;
+	__gh_vm_set_status(ghvm, GH_RM_VM_STATUS_EXITED);
 	ghvm->exit_info.type = le16_to_cpu(payload->exit_type);
-	ghvm->exit_info.reason_size = le32_to_cpu(payload->exit_reason_size);
-	memcpy(&ghvm->exit_info.reason, payload->exit_reason,
-		min(GH_VM_MAX_EXIT_REASON_SIZE, ghvm->exit_info.reason_size));
+	ghvm->exit_info.reason_size = min_t(u32, le32_to_cpu(payload->exit_reason_size),
+					    GH_VM_MAX_EXIT_REASON_SIZE);
+	memcpy(&ghvm->exit_info.reason, payload->exit_reason, ghvm->exit_info.reason_size);
 	up_write(&ghvm->status_lock);
 	wake_up(&ghvm->vm_status_wait);
 
@@ -432,17 +643,34 @@ static int gh_vm_rm_notification(struct notifier_block *nb, unsigned long action
 
 static void gh_vm_stop(struct gh_vm *ghvm)
 {
+	bool running;
 	int ret;
 
-	down_write(&ghvm->status_lock);
-	if (ghvm->vm_status == GH_RM_VM_STATUS_RUNNING) {
-		ret = gh_rm_vm_stop(ghvm->rm, ghvm->vmid);
-		if (ret)
-			dev_warn(ghvm->parent, "Failed to stop VM: %d\n", ret);
-	}
-	up_write(&ghvm->status_lock);
+	/*
+	 * Only check the status under the lock and drop it before issuing the
+	 * RPC: the resource manager may deliver a VM_STATUS/VM_EXITED
+	 * notification (whose handler wants the write lock) while we wait for
+	 * the stop reply.
+	 */
+	down_read(&ghvm->status_lock);
+	running = ghvm->vm_status == GH_RM_VM_STATUS_RUNNING;
+	up_read(&ghvm->status_lock);
 
-	wait_event(ghvm->vm_status_wait, ghvm->vm_status == GH_RM_VM_STATUS_EXITED);
+	if (running) {
+		ret = gh_rm_vm_stop(ghvm->rm, ghvm->vmid);
+		if (ret) {
+			dev_warn(ghvm->parent, "Failed to stop VM: %d\n", ret);
+			/* Don't block forever if RM never transitions the VM. */
+			return;
+		}
+	}
+
+	/*
+	 * Don't insist on GH_RM_VM_STATUS_EXITED: a concurrent reset may move
+	 * the VM to GH_RM_VM_STATUS_RESET instead.  Either way it is no longer
+	 * running, which is all the caller needs.
+	 */
+	wait_event(ghvm->vm_status_wait, ghvm->vm_status != GH_RM_VM_STATUS_RUNNING);
 }
 
 static __must_check struct gh_vm *gh_vm_alloc(struct gh_rm *rm)
@@ -461,6 +689,7 @@ static __must_check struct gh_vm *gh_vm_alloc(struct gh_rm *rm)
 	ghvm->mm = current->mm;
 	mutex_init(&ghvm->mm_lock);
 	INIT_LIST_HEAD(&ghvm->memory_mappings);
+	ghvm->memory_tree = RB_ROOT_CACHED;
 	init_rwsem(&ghvm->status_lock);
 	init_waitqueue_head(&ghvm->vm_status_wait);
 	INIT_WORK(&ghvm->free_work, gh_vm_free);
@@ -468,10 +697,14 @@ static __must_check struct gh_vm *gh_vm_alloc(struct gh_rm *rm)
 	mutex_init(&ghvm->resources_lock);
 	INIT_LIST_HEAD(&ghvm->resources);
 	INIT_LIST_HEAD(&ghvm->resource_tickets);
+	INIT_LIST_HEAD(&ghvm->vcpus);
+	mutex_init(&ghvm->vcpus_lock);
 	init_rwsem(&ghvm->mmio_handler_lock);
 	ghvm->mmio_handler_root = RB_ROOT;
+	/* Non-zero so the zeroed mmio_cache[] starts out invalid */
+	ghvm->mmio_generation = 1;
 	INIT_LIST_HEAD(&ghvm->functions);
-	ghvm->vm_status = GH_RM_VM_STATUS_NO_STATE;
+	/* kzalloc() already left vm_status at GH_RM_VM_STATUS_NO_STATE */
 
 	return ghvm;
 }
@@ -495,15 +728,17 @@ static int gh_vm_start(struct gh_vm *ghvm)
 	ret = gh_rm_notifier_register(ghvm->rm, &ghvm->nb);
 	if (ret)
 		goto err;
+	ghvm->nb_registered = true;
 
 	ret = gh_rm_alloc_vmid(ghvm->rm, 0);
 	if (ret < 0) {
 		gh_rm_notifier_unregister(ghvm->rm, &ghvm->nb);
+		ghvm->nb_registered = false;
 		goto err;
 	}
 	ghvm->vmid = ret;
-	ghvm->vm_status = GH_RM_VM_STATUS_LOAD;
-
+	__gh_vm_set_status(ghvm, GH_RM_VM_STATUS_LOAD);
+	gh_vm_debugfs_create(ghvm);
 	mutex_lock(&ghvm->mm_lock);
 	list_for_each_entry(mapping, &ghvm->memory_mappings, list) {
 		mapping->parcel.acl_entries[0].vmid = cpu_to_le16(ghvm->vmid);
@@ -562,11 +797,11 @@ static int gh_vm_start(struct gh_vm *ghvm)
 
 	ret = gh_rm_vm_init(ghvm->rm, ghvm->vmid);
 	if (ret) {
-		ghvm->vm_status = GH_RM_VM_STATUS_INIT_FAILED;
+		__gh_vm_set_status(ghvm, GH_RM_VM_STATUS_INIT_FAILED);
 		dev_warn(ghvm->parent, "Failed to initialize VM: %d\n", ret);
 		goto err;
 	}
-	ghvm->vm_status = GH_RM_VM_STATUS_READY;
+	__gh_vm_set_status(ghvm, GH_RM_VM_STATUS_READY);
 
 	ret = gh_rm_get_hyp_resources(ghvm->rm, ghvm->vmid, &resources);
 	if (ret) {
@@ -578,11 +813,13 @@ static int gh_vm_start(struct gh_vm *ghvm)
 		ghrsc = gh_rm_alloc_resource(ghvm->rm, &resources->entries[i]);
 		if (!ghrsc) {
 			ret = -ENOMEM;
-			goto err;
+			goto err_free_resources;
 		}
 
 		gh_vm_add_resource(ghvm, ghrsc);
 	}
+
+	kfree(resources);
 
 	ret = gh_rm_vm_start(ghvm->rm, ghvm->vmid);
 	if (ret) {
@@ -590,11 +827,30 @@ static int gh_vm_start(struct gh_vm *ghvm)
 		goto err;
 	}
 
-	ghvm->vm_status = GH_RM_VM_STATUS_RUNNING;
+	__gh_vm_set_status(ghvm, GH_RM_VM_STATUS_RUNNING);
+
+	/*
+	 * In-kernel 16550 emulation (gunyah_uart.c) is kept but not enabled by
+	 * default: taking over 0x3f8..0x3ff stops crosvm from seeing the guest
+	 * console at all, and the guest's 8250 driver then spins on LSR without
+	 * ever transmitting.  Until that is understood, leave the UART to
+	 * crosvm so the serial console keeps working.
+	 */
+	if (ghvm->uart_in_kernel && gh_uart_attach(ghvm, 0x3f8))
+		dev_dbg(ghvm->parent, "in-kernel UART not attached\n");
+
 	up_write(&ghvm->status_lock);
 	return ret;
+err_free_resources:
+	kfree(resources);
 err:
-	/* gh_vm_free will handle releasing resources and reclaiming memory */
+	/*
+	 * Leave everything to gh_vm_free(): it calls gh_rm_vm_reset() and only
+	 * then releases the vmid.  Handing the vmid back here directly does not
+	 * work -- the RM still owns the VM's resources and answers
+	 * GH_RM_ERROR_IRQ_INUSE, which leaks the vmid and eventually makes
+	 * every later VM_START fail with GH_RM_ERROR_NORESOURCE.
+	 */
 	up_write(&ghvm->status_lock);
 	return ret;
 }
@@ -613,11 +869,14 @@ static int gh_vm_ensure_started(struct gh_vm *ghvm)
 		ret = gh_vm_start(ghvm);
 		if (ret)
 			return ret;
-		/** gh_vm_start() is guaranteed to bring status out of
-		 * GH_RM_VM_STATUS_LOAD, thus infinitely recursive call is not
-		 * possible
+
+		/* gh_vm_start() brought the state machine past NO_STATE, so
+		 * checking it again cannot loop forever.  Don't recurse into
+		 * gh_vm_ensure_started(), the stack is bounded here.
 		 */
-		return gh_vm_ensure_started(ghvm);
+		ret = down_read_interruptible(&ghvm->status_lock);
+		if (ret)
+			return ret;
 	}
 
 	/* Unlikely because VM is typically running */
@@ -634,6 +893,10 @@ static long gh_vm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	void __user *argp = (void __user *)arg;
 	long r;
 	bool lend = false;
+
+	/* The VM is being torn down; nothing may be added to it any more. */
+	if (ghvm->releasing)
+		return -ENODEV;
 
 	switch (cmd) {
 	case GH_VM_ANDROID_LEND_USER_MEM:
@@ -675,7 +938,14 @@ static long gh_vm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		if (copy_from_user(&ghvm->fw_config, argp, sizeof(ghvm->fw_config)))
 			break;
 
-		ghvm->auth = GH_RM_VM_AUTH_QCOM_ANDROID_PVM;
+		if (overflows_type(ghvm->fw_config.guest_phys_addr + ghvm->fw_config.size, u64)) {
+			r = -EOVERFLOW;
+			break;
+		}
+
+		/* Only switch to pVM auth if the user hasn't selected one yet */
+		if (ghvm->auth == GH_RM_VM_AUTH_NONE)
+			ghvm->auth = GH_RM_VM_AUTH_QCOM_ANDROID_PVM;
 		r = 0;
 		break;
 	}
@@ -718,21 +988,32 @@ static void gh_vm_free(struct work_struct *work)
 		gh_vm_stop(ghvm);
 
 	gh_vm_remove_functions(ghvm);
+	gh_uart_detach(ghvm);
 	gh_vm_clean_resources(ghvm);
 
+	/*
+	 * The status wait below must tolerate RESET_FAILED as well: without it
+	 * a VM whose reset the RM rejects leaves this worker blocked forever,
+	 * which in turn keeps the vmid allocated.
+	 */
 	if (ghvm->vm_status != GH_RM_VM_STATUS_NO_STATE &&
 	    ghvm->vm_status != GH_RM_VM_STATUS_LOAD &&
-	    ghvm->vm_status != GH_RM_VM_STATUS_RESET) {
+	    ghvm->vm_status != GH_RM_VM_STATUS_RESET &&
+	    ghvm->vm_status != GH_RM_VM_STATUS_RESET_FAILED) {
 		ret = gh_rm_vm_reset(ghvm->rm, ghvm->vmid);
 		if (ret)
 			dev_err(ghvm->parent, "Failed to reset the vm: %d\n", ret);
-		wait_event(ghvm->vm_status_wait, ghvm->vm_status == GH_RM_VM_STATUS_RESET);
+		else
+			wait_event(ghvm->vm_status_wait,
+				   ghvm->vm_status == GH_RM_VM_STATUS_RESET ||
+				   ghvm->vm_status == GH_RM_VM_STATUS_RESET_FAILED);
 	}
 
 	gh_vm_mem_reclaim(ghvm);
 
 	if (ghvm->vm_status > GH_RM_VM_STATUS_NO_STATE) {
-		gh_rm_notifier_unregister(ghvm->rm, &ghvm->nb);
+		if (ghvm->nb_registered)
+			gh_rm_notifier_unregister(ghvm->rm, &ghvm->nb);
 
 		ret = gh_rm_dealloc_vmid(ghvm->rm, ghvm->vmid);
 		if (ret)
@@ -741,6 +1022,7 @@ static void gh_vm_free(struct work_struct *work)
 
 	gh_rm_put(ghvm->rm);
 	mmdrop(ghvm->mm);
+	gh_vm_debugfs_remove(ghvm);
 	kfree(ghvm);
 }
 
@@ -757,7 +1039,13 @@ static void _gh_vm_put(struct kref *kref)
 	/* VM will be reset and make RM calls which can interruptible sleep.
 	 * Defer to a work so this thread can receive signal.
 	 */
-	schedule_work(&ghvm->free_work);
+	ghvm->releasing = true;
+	/*
+	 * Falling back to system_wq is not ideal (see above) but leaking the VM
+	 * entirely is worse: the workqueue only fails to exist during teardown.
+	 */
+	if (!queue_work(gh_vm_free_wq, &ghvm->free_work))
+		schedule_work(&ghvm->free_work);
 }
 
 void gh_vm_put(struct gh_vm *ghvm)

@@ -268,11 +268,6 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	struct drm_crtc *crtc;
 	int ret;
 
-	/* the fw fb could be anywhere in memory */
-	ret = aperture_remove_all_conflicting_devices(drv->name);
-	if (ret)
-		return ret;
-
 	ret = msm_disp_snapshot_init(ddev);
 	if (ret) {
 		DRM_DEV_ERROR(dev, "msm_disp_snapshot_init failed ret = %d\n", ret);
@@ -332,6 +327,17 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	}
 
 	drm_mode_config_reset(ddev);
+
+	/*
+	 * The firmware-provided framebuffer (e.g. simple-framebuffer showing
+	 * the boot logo) could be anywhere in memory. Defer removing it until
+	 * the KMS hardware is fully initialized, so the screen does not go
+	 * blank while the DPU/DSI/panel are still being brought up. This keeps
+	 * the boot logo visible until the DRM fbdev takes over.
+	 */
+	ret = aperture_remove_all_conflicting_devices(drv->name);
+	if (ret)
+		return ret;
 
 	return 0;
 

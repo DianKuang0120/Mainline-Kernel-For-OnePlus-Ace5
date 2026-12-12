@@ -1302,7 +1302,12 @@ static int csid_link_setup(struct media_entity *entity,
 		struct csid_device *csid = v4l2_get_subdevdata(sd);
 		struct device *dev = csid->camss->dev;
 
-		if (flags & MEDIA_LNK_FL_ENABLED)
+		/* The last source pad feeds the VFE PIX path when it exists. */
+		if (local->index == MSM_CSID_PAD_FIRST_SRC + 3 &&
+		    csid->id < csid->camss->res->vfe_num &&
+		    csid->camss->vfe[csid->id].res->line_num > VFE_LINE_PIX)
+			csid->phy.pix_enabled = !!(flags & MEDIA_LNK_FL_ENABLED);
+		else if (flags & MEDIA_LNK_FL_ENABLED)
 			csid->phy.en_vc |= BIT(local->index - 1);
 		else
 			csid->phy.en_vc &= ~BIT(local->index - 1);

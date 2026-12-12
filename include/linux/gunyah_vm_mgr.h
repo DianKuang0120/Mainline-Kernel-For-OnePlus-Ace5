@@ -129,21 +129,38 @@ void gh_vm_remove_resource_ticket(struct gh_vm *ghvm, struct gh_vm_resource_tick
  * gh_vm_io_handler contains the info about an io device and its associated
  * addr and the ops associated with the io device.
  */
+/**
+ * struct gh_vm_io_handler - A handler for a range of guest MMIO addresses
+ * @node: rb-tree node, keyed by @addr
+ * @addr: first guest physical address covered
+ * @size: number of bytes covered, 0 means "exactly one access of @len bytes"
+ * @datamatch: only handle writes whose value equals @data
+ * @len: width of the access this handler is for (datamatch only)
+ * @data: value to match on writes (datamatch only)
+ * @ops: callbacks
+ *
+ * A handler with @size != 0 covers [@addr, @addr + @size) and is offered
+ * every access that lands inside that range.  This lets one handler serve a
+ * whole device, e.g. all eight registers of a 16550 UART.
+ */
 struct gh_vm_io_handler {
 	struct rb_node node;
 	u64 addr;
+	u64 size;
 
 	bool datamatch;
 	u8 len;
 	u64 data;
 	struct gh_vm_io_handler_ops *ops;
 };
-
 /*
  * gh_vm_io_handler_ops contains function pointers associated with an iodevice.
+ * read()/write() return 0 if the access was fully handled in the kernel, in
+ * which case the vCPU keeps running; any other value falls back to userspace.
+ * read() returns the value read by the guest in @data.
  */
 struct gh_vm_io_handler_ops {
-	int (*read)(struct gh_vm_io_handler *io_dev, u64 addr, u32 len, u64 data);
+	int (*read)(struct gh_vm_io_handler *io_dev, u64 addr, u32 len, u64 *data);
 	int (*write)(struct gh_vm_io_handler *io_dev, u64 addr, u32 len, u64 data);
 };
 

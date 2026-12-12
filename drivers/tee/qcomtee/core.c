@@ -34,9 +34,18 @@ int qcomtee_next_arg_type(struct qcomtee_arg *u, int i,
  * QTEE expects IDs with QCOMTEE_MSG_OBJECT_NS_BIT set for objects of
  * QCOMTEE_OBJECT_TYPE_CB type. The first ID with QCOMTEE_MSG_OBJECT_NS_BIT
  * set is reserved for the primordial object.
+ *
+ * The lower 16 bits of a local object ID are the QTEE "server id":
+ *   KRNL_SRVR_ID = 0x0 (primordial object)
+ *   MEM_RGN_SRVR_ID = 0x1
+ *   MEM_MAP_SRVR_ID = 0x2
+ *   CBOBJ_SERVER_ID_START = 0x10 (callback objects)
+ * CB objects must therefore start at server id 0x10, otherwise their IDs
+ * collide with the MEM_RGN/MEM_MAP namespace and QTEE rejects them
+ * (e.g. fingerprint TA loadFromRegion returns INVALID_BUFFER = 10).
  */
 #define QCOMTEE_OBJECT_PRIMORDIAL (QCOMTEE_MSG_OBJECT_NS_BIT)
-#define QCOMTEE_OBJECT_ID_START (QCOMTEE_OBJECT_PRIMORDIAL + 1)
+#define QCOMTEE_OBJECT_ID_START (QCOMTEE_MSG_OBJECT_NS_BIT + 0x10)
 #define QCOMTEE_OBJECT_ID_END (U32_MAX)
 
 #define QCOMTEE_OBJECT_SET(p, type, ...) \
@@ -96,8 +105,8 @@ static void qcomtee_do_release_qtee_object(struct work_struct *work)
 						QCOMTEE_MSG_OBJECT_OP_RELEASE,
 						args, &result);
 
-	/* Is it safe to retry the release? */
-	if (ret && ret != -ENODEV) {
+	/* Is it safe to retry the release?  Not during module removal. */
+	if (ret && ret != -ENODEV && !qcomtee->removing) {
 		queue_work(qcomtee->wq, &object->work);
 	} else {
 		if (ret || result)

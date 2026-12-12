@@ -410,6 +410,10 @@ static void ipa_modem_crashed(struct ipa *ipa)
 	struct device *dev = ipa->dev;
 	int ret;
 
+	/* A failed recovery retains its resources until the next system boot. */
+	if (atomic_read(&ipa->modem_state) == IPA_MODEM_STATE_STOPPING)
+		return;
+
 	/* Prevent the modem from triggering a call to ipa_setup() */
 	ipa_smp2p_irq_disable_setup(ipa);
 
@@ -432,6 +436,29 @@ static void ipa_modem_crashed(struct ipa *ipa)
 	ret = ipa_endpoint_modem_exception_reset_all(ipa);
 	if (ret)
 		dev_err(dev, "error %d resetting exception endpoint\n", ret);
+	if (ret == -ETIMEDOUT) {
+		struct net_device *netdev = ipa->modem_netdev;
+
+		/* The command channel may still own an in-flight DMA transaction.
+		 * Do not queue more commands, free its buffers, or runtime suspend
+		 * the device.  ipa_remove() already retains resources when the
+		 * modem cannot be stopped; use that path to allow system shutdown
+		 * without pretending the hardware has recovered.
+		 */
+		atomic_set(&ipa->modem_state, IPA_MODEM_STATE_STOPPING);
+		/* Publish the failed state before detaching the network device. */
+		smp_mb__after_atomic();
+		if (netdev) {
+			struct ipa_priv *priv = netdev_priv(netdev);
+
+			cancel_work_sync(&priv->work);
+			netif_device_detach(netdev);
+		}
+		dev_err(dev, "pipeline reset failed; retaining IPA resources until reboot\n");
+
+		/* Deliberately retain the runtime PM reference acquired above. */
+		return;
+	}
 
 	ipa_endpoint_modem_pause_all(ipa, false);
 

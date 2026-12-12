@@ -259,6 +259,7 @@ config VIDEO_IMX335
 
 config VIDEO_IMX355
 	tristate "Sony IMX355 sensor support"
+	select V4L2_CCI_I2C
 	help
 	  This is a Video4Linux2 sensor driver for the Sony
 	  IMX355 camera.
@@ -280,6 +281,7 @@ config VIDEO_IMX906
 config VIDEO_IMX412
 	tristate "Sony IMX412 sensor support"
 	depends on OF
+	select V4L2_CCI_I2C
 	help
 	  This is a Video4Linux2 sensor driver for the Sony
 	  IMX412 camera.
@@ -298,6 +300,16 @@ config VIDEO_IMX415
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx415.
 
+config VIDEO_IMX471
+	tristate "Sony IMX471 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX471 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx471.
+
 config VIDEO_IMX480
 	tristate "Sony IMX480 sensor support"
 	select V4L2_CCI_I2C
@@ -307,6 +319,17 @@ config VIDEO_IMX480
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx480.
+
+config VIDEO_IMX678
+	tristate "Sony IMX678 sensor support"
+	depends on GPIOLIB
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX678 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx678.
 
 config VIDEO_MAX9271_LIB
 	tristate
@@ -956,6 +979,16 @@ config VIDEO_DW9807_VCM
 	  DW9807 is a 10 bit DAC with 100mA output current sink
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
+
+config VIDEO_AK7316
+	tristate "AK7316/DW9827C lens voice coil support"
+	depends on I2C && VIDEO_DEV
+	select V4L2_CTRL_CLASS_CAMERA
+	help
+	  This is a driver for the AK7316 and DW9827C camera lens voice
+	  coil motors used on the OnePlus 13R (giulia) main camera.
+	  The focus position is a 16 bit DAC at register 0x03, reached over
+	  the Qualcomm CCI bus.
 
 endif
 

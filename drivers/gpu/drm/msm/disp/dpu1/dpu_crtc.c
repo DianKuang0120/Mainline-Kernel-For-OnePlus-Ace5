@@ -11,8 +11,11 @@
 #include <linux/debugfs.h>
 #include <linux/ktime.h>
 #include <linux/bits.h>
+#include <linux/hdmi.h>
+#include <linux/limits.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_flip_work.h>
@@ -23,6 +26,7 @@
 #include <drm/drm_vblank.h>
 #include <drm/drm_self_refresh_helper.h>
 
+#include "msm_hdr.h"
 #include "dpu_kms.h"
 #include "dpu_hw_lm.h"
 #include "dpu_hw_ctl.h"
@@ -37,6 +41,311 @@
 /* layer mixer index on dpu_crtc */
 #define LEFT_MIXER 0
 #define RIGHT_MIXER 1
+
+/*
+ * HDR (PQ) output support.
+ *
+ * Compositors such as KWin hand the display a PQ (SMPTE ST 2084) encoded
+ * signal and expect the sink to apply the inverse EOTF, because that is what
+ * a HDMI/DP sink does.  A panel driven by the DPU does not do that, so the
+ * DPU has to decode PQ first and then re-encode the result with the panel
+ * gamma, scaled down to the peak luminance the panel advertised in its EDID.
+ * Both steps are folded into a single 1D LUT which is programmed into the
+ * DSPP gamma correction (GC) block.
+ *
+ * The kernel has no floating point, so the ST 2084 EOTF and the panel gamma
+ * are evaluated with Q16.16 fixed point math, using Q32.32 where more range
+ * or precision is needed.
+ */
+#define DPU_FP_SHIFT	16
+#define DPU_FP_ONE	(1 << DPU_FP_SHIFT)
+#define DPU_FP32_ONE	(1LL << 32)
+
+#define DPU_HDR_PQ_MAX_NITS	10000
+/* Used when the connector does not advertise a usable peak luminance */
+/*
+ * Used when the connector does not advertise a usable luminance.  KWin
+ * delivers PQ with a 203 nit (BT.2408 diffuse white) reference white, so
+ * this value makes SDR white land exactly on full panel code.  Any other
+ * value shifts the whole tone curve and washes the picture out.
+ */
+#define DPU_HDR_DEFAULT_PEAK_NITS	203
+
+/* Multiply two Q16.16 values */
+static inline s64 dpu_fp_mul(s64 a, s64 b)
+{
+	return (a * b) >> DPU_FP_SHIFT;
+}
+
+/**
+ * dpu_fp_log2 - base 2 logarithm of a Q16.16 value
+ * @x: value to take the logarithm of
+ *
+ * Returns LOG2(x) in Q16.16, or S64_MIN for x == 0.
+ */
+static s64 dpu_fp_log2(u64 x)
+{
+	s64 e = 0, y, z, z2, z3, z5, z7, z9, z11, sum;
+
+	if (!x)
+		return S64_MIN;
+
+	/* normalize the mantissa into [1, 2) */
+	while (x >= (u64)(2 * (u64)DPU_FP_ONE)) {
+		x >>= 1;
+		e++;
+	}
+	while (x < (u64)DPU_FP_ONE) {
+		x <<= 1;
+		e--;
+	}
+
+	/*
+	 * LOG2(y) = LOG(y) / LOG(2) with
+	 * LOG(y) = 2 * (z + z^3/3 + z^5/5 + z^7/7 + ...) and
+	 * z = (y - 1) / (y + 1), which keeps z within [0, 1/3].
+	 */
+	y = (s64)x;
+	z = ((y - DPU_FP_ONE) * DPU_FP_ONE) / (y + DPU_FP_ONE);
+	z2 = dpu_fp_mul(z, z);
+	z3 = dpu_fp_mul(z2, z);
+	z5 = dpu_fp_mul(z2, z3);
+	z7 = dpu_fp_mul(z2, z5);
+	z9 = dpu_fp_mul(z2, z7);
+	z11 = dpu_fp_mul(z2, z9);
+	sum = z + z3 / 3 + z5 / 5 + z7 / 7 + z9 / 9 + z11 / 11;
+
+	/* 1 / LOG(2) in Q16.16 is 94548 */
+	return e * DPU_FP_ONE + ((sum * 2 * 94548) >> DPU_FP_SHIFT);
+}
+
+/**
+ * dpu_fp_exp2 - 2 raised to a Q16.16 power
+ * @x: exponent in Q16.16
+ *
+ * Returns 2^x in Q16.16, saturated on overflow/underflow.
+ */
+static u64 dpu_fp_exp2(s64 x)
+{
+	s64 e = x >> DPU_FP_SHIFT;
+	u64 fr = (u64)(x & 0xffff);
+	u64 t, t2, t3, t4, t5, t6, t7, sum;
+
+	/* 2^fr = EXP(fr * LOG(2)), with LOG(2) in Q16.16 being 45426 */
+	t = (fr * 45426) >> DPU_FP_SHIFT;
+	t2 = dpu_fp_mul(t, t);
+	t3 = dpu_fp_mul(t2, t);
+	t4 = dpu_fp_mul(t2, t2);
+	t5 = dpu_fp_mul(t4, t);
+	t6 = dpu_fp_mul(t3, t3);
+	t7 = dpu_fp_mul(t4, t3);
+	sum = DPU_FP_ONE + t + t2 / 2 + t3 / 6 + t4 / 24 + t5 / 120 +
+	      t6 / 720 + t7 / 5040;
+
+	if (e >= 0) {
+		if (e > 40)
+			return U64_MAX;
+		return sum << e;
+	}
+	if (-e > 40)
+		return 0;
+	return sum >> -e;
+}
+
+/**
+ * dpu_pq_panel_code - convert a PQ encoded code to a panel encoded code
+ * @x: PQ encoded input in Q16.16
+ * @log2_scale: LOG2(10000 / peak_nits) in Q16.16
+ *
+ * Applies the SMPTE ST 2084 EOTF, scales the resulting linear luminance down
+ * to the peak luminance of the panel and finally applies the panel gamma
+ * (2.2).  The whole computation is done in the logarithmic domain so that
+ * the very dark end of the PQ curve does not lose precision.
+ *
+ * Returns the panel encoded value in Q16.16.
+ */
+static u64 dpu_pq_panel_code(u64 x, s64 log2_scale)
+{
+	s64 lx, ln, u, term, d, num, den, r, lr, ly;
+
+	if (!x)
+		return 0;
+
+	lx = dpu_fp_log2(x);		/* LOG2(x) */
+	ln = lx * 45426;		/* LOG(x)   : Q32.32 */
+	u = (ln * 4096) / 322944;	/* LOG(x)/m2 : Q32.32 */
+
+	/*
+	 * p = x^(1/m2) is very close to 1 for the whole PQ range, so compute
+	 * d = 1 - p straight from the expm1() series instead of subtracting a
+	 * rounded p from 1: that subtraction would destroy most of the
+	 * significant bits of d and get amplified by the (1/m1) exponent
+	 * below.
+	 */
+	term = DPU_FP32_ONE + u / 5;
+	term = DPU_FP32_ONE + (((u / 4) * term) >> 32);
+	term = DPU_FP32_ONE + (((u / 3) * term) >> 32);
+	term = DPU_FP32_ONE + (((u / 2) * term) >> 32);
+	d = -((u * term) >> 32);
+
+	/*
+	 * (p - c1) / (c2 - c3 * p) with c1 = 3424/4096, c2 = 2413*32/4096 and
+	 * c3 = 2392*32/4096.  Rewritten in terms of d it becomes the much
+	 * better conditioned (0.1640625 - d) / (0.1640625 + 18.6875 * d).
+	 */
+	num = 704643072 - d;			/* 0.1640625 << 32 */
+	if (num <= 0)
+		return 0;
+	den = 704643072 + ((d * 299) >> 4);	/* 18.6875 == 299 / 16 */
+	r = (num << DPU_FP_SHIFT) / den;	/* Q16.16 */
+	if (r <= 0)
+		return 0;
+
+	lr = dpu_fp_log2((u64)r);	/* LOG2(PQ EOTF output) */
+	ly = (lr * 16384) / 2610;	/* ^ (1/m1) */
+	ly += log2_scale;		/* scale down to the panel peak */
+	if (ly > 0)
+		ly = 0;			/* clip to the panel peak */
+
+	ly = (ly * 1000) / 2200;	/* ^ (1/2.2), the panel gamma */
+
+	return dpu_fp_exp2(ly);
+}
+
+/* Map a 16 bit LUT value onto the index of a DPU gamma LUT */
+static inline u32 dpu_lut_index(u16 val)
+{
+	return ((u32)val * (DPU_GAMMA_LUT_SIZE - 1) + 0x7fff) / 0xffff;
+}
+
+/**
+ * dpu_crtc_build_hdr_gc_lut - build the PQ to panel gamma LUT
+ * @state: CRTC state, may carry a compositor supplied gamma LUT
+ * @peak_nits: peak luminance of the panel in cd/m^2
+ *
+ * Returns a newly allocated DPU_GAMMA_LUT_SIZE entries LUT, or NULL on
+ * allocation failure.
+ */
+static struct drm_color_lut *dpu_crtc_build_hdr_gc_lut(struct drm_crtc_state *state,
+						       u32 peak_nits)
+{
+	const struct drm_color_lut *user = NULL;
+	struct drm_color_lut *lut;
+	s64 log2_scale;
+	u32 scale;
+	u64 x;
+	int i;
+
+	if (peak_nits < 100 || peak_nits > DPU_HDR_PQ_MAX_NITS)
+		peak_nits = DPU_HDR_DEFAULT_PEAK_NITS;
+
+	/* Allow a runtime override, 0 keeps the value advertised by the panel */
+	if (msm_hdr_peak_nits >= 100 && msm_hdr_peak_nits <= DPU_HDR_PQ_MAX_NITS)
+		peak_nits = msm_hdr_peak_nits;
+
+	lut = kcalloc(DPU_GAMMA_LUT_SIZE, sizeof(*lut), GFP_KERNEL);
+	if (!lut)
+		return NULL;
+
+	if (state->gamma_lut && state->gamma_lut->data)
+		user = state->gamma_lut->data;
+
+	scale = DIV_ROUND_CLOSEST(DPU_HDR_PQ_MAX_NITS * DPU_FP_ONE, peak_nits);
+	log2_scale = dpu_fp_log2(scale);
+
+	for (i = 0; i < DPU_GAMMA_LUT_SIZE; i++) {
+		u64 code;
+
+		x = ((u64)i * DPU_FP_ONE) / (DPU_GAMMA_LUT_SIZE - 1);
+		code = dpu_pq_panel_code(x, log2_scale);
+
+		/* Global brightness scale, keeps the shape of the curve */
+		if (msm_hdr_scale_pct > 0 && msm_hdr_scale_pct != 100)
+			code = (code * msm_hdr_scale_pct) / 100;
+
+		if (code > 0xffff)
+			code = 0xffff;
+
+		lut[i].red = code;
+		lut[i].green = code;
+		lut[i].blue = code;
+	}
+
+	/* The compositor supplied LUT is applied after the PQ conversion */
+	if (user) {
+		for (i = 0; i < DPU_GAMMA_LUT_SIZE; i++) {			lut[i].red = user[dpu_lut_index(lut[i].red)].red;
+			lut[i].green = user[dpu_lut_index(lut[i].green)].green;
+			lut[i].blue = user[dpu_lut_index(lut[i].blue)].blue;
+		}
+	}
+
+	return lut;
+}
+
+/*
+ * Look for a connector feeding @crtc which is being sent PQ (ST 2084) data.
+ */
+static void dpu_crtc_check_hdr(struct drm_atomic_commit *state,
+			       struct drm_crtc *crtc,
+			       struct dpu_crtc_state *cstate)
+{
+	struct drm_connector *conn;
+	struct drm_connector_list_iter conn_iter;
+	u32 peak_nits = 0;
+
+	cstate->hdr_pq = false;
+	cstate->hdr_peak_nits = 0;
+
+	/*
+	 * Walk the connectors attached to this CRTC using their committed state:
+	 * the HDR metadata is set once when the compositor enables HDR and from
+	 * then on it is absent from most atomic commits, so looking at the
+	 * connector states carried by @state alone would clear the HDR state on
+	 * the next page flip.
+	 */
+	drm_connector_list_iter_begin(crtc->dev, &conn_iter);
+	drm_for_each_connector_iter(conn, &conn_iter) {
+		const struct hdr_output_metadata *hdr;
+		struct drm_connector_state *conn_state = conn->state;
+
+		if (!conn_state || conn_state->crtc != crtc)
+			continue;
+
+		hdr = conn_state->hdr_output_metadata ?
+		      conn_state->hdr_output_metadata->data : NULL;
+
+		/*
+		 * Userselected EOTF.  Depending on the userspace it is either
+		 * the plain value or a bitmask of the supported values.
+		 */
+		if (hdr &&
+		    (hdr->hdmi_metadata_type1.eotf == HDMI_EOTF_SMPTE_ST2084 ||
+		     (hdr->hdmi_metadata_type1.eotf &
+		      BIT(HDMI_EOTF_SMPTE_ST2084)))) {
+			cstate->hdr_pq = true;
+			break;
+		}
+	}
+	drm_connector_list_iter_end(&conn_iter);
+
+	if (!cstate->hdr_pq)
+		return;
+
+	drm_connector_list_iter_begin(crtc->dev, &conn_iter);
+	drm_for_each_connector_iter(conn, &conn_iter) {
+		u32 peak;
+
+		if (!conn->state || conn->state->crtc != crtc)
+			continue;
+
+		peak = conn->display_info.luminance_range.max_luminance;
+		if (peak)
+			peak_nits = peak;
+	}
+	drm_connector_list_iter_end(&conn_iter);
+
+	cstate->hdr_peak_nits = peak_nits;
+}
 
 /* timeout in ms waiting for frame done */
 #define DPU_CRTC_FRAME_DONE_TIMEOUT_MS	60
@@ -815,14 +1124,11 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
 }
 
-static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
+static void _dpu_crtc_get_gc_lut(const struct drm_color_lut *lut,
 		struct dpu_hw_gc_lut *gc_lut)
 {
-	struct drm_color_lut *lut;
 	int i;
 	u32 val_even, val_odd;
-
-	lut = (struct drm_color_lut *)state->gamma_lut->data;
 
 	if (!lut)
 		return;
@@ -844,27 +1150,51 @@ static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
 	gc_lut->flags = 0;
 }
 
-static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
+static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc,
+		struct drm_crtc_state *state)
 {
-	struct drm_crtc_state *state = crtc->state;
-	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(state);
+	struct dpu_crtc *dpu_crtc = to_dpu_crtc(crtc);
 	struct dpu_crtc_mixer *mixer = cstate->mixers;
 	struct dpu_hw_pcc_cfg cfg;
 	struct dpu_hw_gc_lut *gc_lut;
+	struct drm_color_lut *hdr_lut = NULL;
 	struct dpu_hw_ctl *ctl;
 	struct dpu_hw_dspp *dspp;
+	bool hdr_changed;
 	int i;
 
+	/*
+	 * HDR is driven by the connector's HDR metadata, which does not set
+	 * color_mgmt_changed, so the blocks also have to be reprogrammed when
+	 * the HDR state changed on its own.
+	 */
+	hdr_changed = dpu_crtc->hdr_pq != cstate->hdr_pq ||
+		      dpu_crtc->hdr_peak_nits != cstate->hdr_peak_nits ||
+		      dpu_crtc->hdr_peak_override != msm_hdr_peak_nits ||
+		      dpu_crtc->hdr_scale_override != msm_hdr_scale_pct;
 
-	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state))
+	if (hdr_changed || state->color_mgmt_changed)
+		DPU_DEBUG("%s: hdr_pq=%d peak=%u cm_changed=%d mixers=%u\n",
+			  dpu_crtc->name, cstate->hdr_pq, cstate->hdr_peak_nits,
+			  state->color_mgmt_changed, cstate->num_mixers);
+	if (!hdr_changed && !state->color_mgmt_changed &&
+	    !drm_atomic_crtc_needs_modeset(state))
 		return;
+
+	if (cstate->hdr_pq)
+		hdr_lut = dpu_crtc_build_hdr_gc_lut(state, cstate->hdr_peak_nits);
 
 	for (i = 0; i < cstate->num_mixers; i++) {
 		ctl = mixer[i].lm_ctl;
 		dspp = mixer[i].hw_dspp;
 
-		if (!dspp)
+		if (!dspp) {
+			if (hdr_lut)
+				DPU_ERROR("%s: no DSPP for mixer %d, cannot apply the HDR LUT\n",
+					  dpu_crtc->name, i);
 			continue;
+		}
 
 		if (dspp->ops.setup_pcc) {
 			if (!state->ctm) {
@@ -880,13 +1210,18 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 		}
 
 		if (dspp->ops.setup_gc) {
-			if (!state->gamma_lut) {
+			const struct drm_color_lut *lut = hdr_lut;
+
+			if (!lut && state->gamma_lut)
+				lut = state->gamma_lut->data;
+
+			if (!lut) {
 				dspp->ops.setup_gc(dspp, NULL);
 			} else {
 				gc_lut = kzalloc_obj(*gc_lut);
 				if (!gc_lut)
 					continue;
-				_dpu_crtc_get_gc_lut(state, gc_lut);
+				_dpu_crtc_get_gc_lut(lut, gc_lut);
 				dspp->ops.setup_gc(dspp, gc_lut);
 				kfree(gc_lut);
 			}
@@ -896,26 +1231,34 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 				mixer[i].hw_dspp->idx, DPU_DSPP_GC);
 		}
 	}
+
+	kfree(hdr_lut);
+
+	dpu_crtc->hdr_pq = cstate->hdr_pq;
+	dpu_crtc->hdr_peak_nits = cstate->hdr_peak_nits;
+	dpu_crtc->hdr_peak_override = msm_hdr_peak_nits;
+	dpu_crtc->hdr_scale_override = msm_hdr_scale_pct;
 }
 
 static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 		struct drm_atomic_commit *state)
 {
-	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc_state);
 	struct drm_encoder *encoder;
 
-	if (!crtc->state->enable) {
+	if (!crtc_state->enable) {
 		DRM_DEBUG_ATOMIC("crtc%d -> enable %d, skip atomic_begin\n",
-				crtc->base.id, crtc->state->enable);
+				crtc->base.id, crtc_state->enable);
 		return;
 	}
 
 	DRM_DEBUG_ATOMIC("crtc%d\n", crtc->base.id);
 
-	_dpu_crtc_check_and_setup_lm_bounds(crtc, crtc->state);
+	_dpu_crtc_check_and_setup_lm_bounds(crtc, crtc_state);
 
 	/* encoder will trigger pending mask now */
-	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask)
+	drm_for_each_encoder_mask(encoder, crtc->dev, crtc_state->encoder_mask)
 		dpu_encoder_trigger_kickoff_pending(encoder);
 
 	/*
@@ -928,7 +1271,7 @@ static void dpu_crtc_atomic_begin(struct drm_crtc *crtc,
 
 	_dpu_crtc_blend_setup(crtc);
 
-	_dpu_crtc_setup_cp_blocks(crtc);
+	_dpu_crtc_setup_cp_blocks(crtc, crtc_state);
 
 	/*
 	 * PP_DONE irq is only used by command mode for now.
@@ -1423,7 +1766,7 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut)
+	if (crtc_state->ctm || crtc_state->gamma_lut || to_dpu_crtc_state(crtc_state)->hdr_pq)
 		topology.num_dspp = topology.num_lm;
 
 	return topology;
@@ -1533,10 +1876,20 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	int rc = 0;
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
+	bool hdr_changed;
+
+	dpu_crtc_check_hdr(state, crtc, cstate);
+
+	/*
+	 * An HDR state change needs DSPP blocks for the PQ to panel gamma
+	 * conversion, which are only reserved here.  It does not set any of the
+	 * flags below, so take it into account explicitly.
+	 */
+	hdr_changed = dpu_crtc->hdr_pq != cstate->hdr_pq;
 
 	/* don't reallocate resources if only ACTIVE has beeen changed */
 	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
-	    crtc_state->color_mgmt_changed) {
+	    crtc_state->color_mgmt_changed || hdr_changed) {
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;

@@ -283,10 +283,100 @@ const struct camss_formats vfe_formats_pix_845 = {
 	.formats = formats_rdi_845
 };
 
+/*
+ * SM8650 PIX (VFE880) sink accepts Bayer from the CSID IPP path, while the
+ * source is a processed linear YUV format. Keep this table separate from RDI:
+ * an RDI line must continue to expose Bayer on its source pad.
+ */
+static const struct camss_format_info formats_pix_880[] = {
+	{ MEDIA_BUS_FMT_SBGGR8_1X8, 8, V4L2_PIX_FMT_SBGGR8, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 8) },
+	{ MEDIA_BUS_FMT_SGBRG8_1X8, 8, V4L2_PIX_FMT_SGBRG8, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 8) },
+	{ MEDIA_BUS_FMT_SGRBG8_1X8, 8, V4L2_PIX_FMT_SGRBG8, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 8) },
+	{ MEDIA_BUS_FMT_SRGGB8_1X8, 8, V4L2_PIX_FMT_SRGGB8, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 8) },
+	{ MEDIA_BUS_FMT_SBGGR10_1X10, 10, V4L2_PIX_FMT_SBGGR10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SGBRG10_1X10, 10, V4L2_PIX_FMT_SGBRG10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SGRBG10_1X10, 10, V4L2_PIX_FMT_SGRBG10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SRGGB10_1X10, 10, V4L2_PIX_FMT_SRGGB10P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+	{ MEDIA_BUS_FMT_SBGGR12_1X12, 12, V4L2_PIX_FMT_SBGGR12P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 12) },
+	{ MEDIA_BUS_FMT_SGBRG12_1X12, 12, V4L2_PIX_FMT_SGBRG12P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 12) },
+	{ MEDIA_BUS_FMT_SGRBG12_1X12, 12, V4L2_PIX_FMT_SGRBG12P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 12) },
+	{ MEDIA_BUS_FMT_SRGGB12_1X12, 12, V4L2_PIX_FMT_SRGGB12P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 12) },
+	{ MEDIA_BUS_FMT_SBGGR14_1X14, 14, V4L2_PIX_FMT_SBGGR14P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 14) },
+	{ MEDIA_BUS_FMT_SGBRG14_1X14, 14, V4L2_PIX_FMT_SGBRG14P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 14) },
+	{ MEDIA_BUS_FMT_SGRBG14_1X14, 14, V4L2_PIX_FMT_SGRBG14P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 14) },
+	{ MEDIA_BUS_FMT_SRGGB14_1X14, 14, V4L2_PIX_FMT_SRGGB14P, 1,
+	  PER_PLANE_DATA(0, 1, 1, 1, 1, 14) },
+	{ MEDIA_BUS_FMT_YUYV8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+	{ MEDIA_BUS_FMT_YVYU8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+	{ MEDIA_BUS_FMT_UYVY8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+	{ MEDIA_BUS_FMT_VYUY8_1_5X8, 8, V4L2_PIX_FMT_NV12, 1,
+	  PER_PLANE_DATA(0, 1, 1, 2, 3, 8) },
+};
+
+const struct camss_formats vfe_formats_pix_880 = {
+	.nformats = ARRAY_SIZE(formats_pix_880),
+	.formats = formats_pix_880
+};
+
 static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
 			    unsigned int index, u32 src_req_code)
 {
 	struct vfe_device *vfe = to_vfe(line);
+	u32 pix_src_code[] = {
+		MEDIA_BUS_FMT_YUYV8_1_5X8,
+		MEDIA_BUS_FMT_YVYU8_1_5X8,
+		MEDIA_BUS_FMT_UYVY8_1_5X8,
+		MEDIA_BUS_FMT_VYUY8_1_5X8,
+	};
+
+	/*
+	 * The PIX path receives Bayer from the CSID IPP/SFE input and produces
+	 * linear YUV. RDI must keep returning its Bayer sink code, so do not
+	 * apply this mapping to other lines.
+	 */
+	if (vfe_line_is_pix(line)) {
+		switch (sink_code) {
+		case MEDIA_BUS_FMT_SBGGR8_1X8:
+		case MEDIA_BUS_FMT_SGBRG8_1X8:
+		case MEDIA_BUS_FMT_SGRBG8_1X8:
+		case MEDIA_BUS_FMT_SRGGB8_1X8:
+		case MEDIA_BUS_FMT_SBGGR10_1X10:
+		case MEDIA_BUS_FMT_SGBRG10_1X10:
+		case MEDIA_BUS_FMT_SGRBG10_1X10:
+		case MEDIA_BUS_FMT_SRGGB10_1X10:
+		case MEDIA_BUS_FMT_SBGGR12_1X12:
+		case MEDIA_BUS_FMT_SGBRG12_1X12:
+		case MEDIA_BUS_FMT_SGRBG12_1X12:
+		case MEDIA_BUS_FMT_SRGGB12_1X12:
+		case MEDIA_BUS_FMT_SBGGR14_1X14:
+		case MEDIA_BUS_FMT_SGBRG14_1X14:
+		case MEDIA_BUS_FMT_SGRBG14_1X14:
+		case MEDIA_BUS_FMT_SRGGB14_1X14:
+			return camss_format_find_code(pix_src_code,
+						      ARRAY_SIZE(pix_src_code),
+						      index, src_req_code);
+		default:
+			break;
+		}
+	}
 
 	switch (vfe->camss->res->version) {
 	case CAMSS_8x16:
@@ -447,24 +537,28 @@ u32 vfe_hw_version(struct vfe_device *vfe)
  * @vfe: VFE Device
  * @wm: Write master id
  */
-void vfe_buf_done(struct vfe_device *vfe, int wm)
+void vfe_buf_done_line(struct vfe_device *vfe, enum vfe_line_id line_id)
 {
-	struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
+	struct vfe_line *line;
 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	struct camss_buffer *ready_buf;
 	struct vfe_output *output;
 	unsigned long flags;
 	u32 index;
 	u64 ts = ktime_get_ns();
+	unsigned int i;
+
+	if (line_id < VFE_LINE_RDI0 || line_id >= vfe->res->line_num) {
+		dev_err_ratelimited(vfe->camss->dev,
+				    "Received done for invalid line %d\n", line_id);
+		return;
+	}
+
+	line = &vfe->line[line_id];
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
-	if (vfe->wm_output_map[wm] == VFE_LINE_NONE) {
-		dev_err_ratelimited(vfe->camss->dev,
-				    "Received wm done for unmapped index\n");
-		goto out_unlock;
-	}
-	output = &vfe->line[vfe->wm_output_map[wm]].output;
+	output = &line->output;
 
 	ready_buf = output->buf[0];
 	if (!ready_buf) {
@@ -484,9 +578,9 @@ void vfe_buf_done(struct vfe_device *vfe, int wm)
 	output->buf[index] = vfe_buf_get_pending(output);
 
 	if (output->buf[index]) {
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[index]->addr[0],
-				   line);
+		for (i = 0; i < output->wm_num; i++)
+			ops->vfe_wm_update(vfe, output->wm_idx[i],
+					   output->buf[index]->addr[i], line);
 		ops->reg_update(vfe, line->id);
 	} else {
 		output->gen2.active_num--;
@@ -502,6 +596,26 @@ out_unlock:
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 }
 
+void vfe_buf_done(struct vfe_device *vfe, int wm)
+{
+	enum vfe_line_id line_id;
+
+	if (wm < 0 || wm >= ARRAY_SIZE(vfe->wm_output_map)) {
+		dev_err_ratelimited(vfe->camss->dev,
+				    "Received done for invalid WM %d\n", wm);
+		return;
+	}
+
+	line_id = vfe->wm_output_map[wm];
+	if (line_id == VFE_LINE_NONE) {
+		dev_err_ratelimited(vfe->camss->dev,
+				    "Received wm done for unmapped index\n");
+		return;
+	}
+
+	vfe_buf_done_line(vfe, line_id);
+}
+
 int vfe_enable_output_v2(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
@@ -510,6 +624,7 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	struct media_pad *sensor_pad;
 	unsigned long flags;
 	unsigned int frame_skip = 0;
+	unsigned int plane;
 	unsigned int i;
 
 	sensor_pad = camss_find_sensor_pad(&line->subdev.entity);
@@ -543,15 +658,17 @@ int vfe_enable_output_v2(struct vfe_line *line)
 	output->wait_reg_update = 0;
 	reinit_completion(&output->reg_update);
 
-	ops->vfe_wm_start(vfe, output->wm_idx[0], line);
+	for (i = 0; i < output->wm_num; i++)
+		ops->vfe_wm_start(vfe, output->wm_idx[i], line);
 
 	for (i = 0; i < CAMSS_INIT_BUF_COUNT; i++) {
 		output->buf[i] = vfe_buf_get_pending(output);
 		if (!output->buf[i])
 			break;
 		output->gen2.active_num++;
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   output->buf[i]->addr[0], line);
+		for (plane = 0; plane < output->wm_num; plane++)
+			ops->vfe_wm_update(vfe, output->wm_idx[plane],
+					   output->buf[i]->addr[plane], line);
 		ops->reg_update(vfe, line->id);
 	}
 
@@ -578,6 +695,7 @@ int vfe_queue_buffer_v2(struct camss_video *vid,
 	const struct vfe_hw_ops *ops = vfe->res->hw_ops;
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int plane;
 
 	output = &line->output;
 
@@ -586,8 +704,9 @@ int vfe_queue_buffer_v2(struct camss_video *vid,
 	if (output->state == VFE_OUTPUT_ON &&
 	    output->gen2.active_num < 2) {
 		output->buf[output->gen2.active_num++] = buf;
-		ops->vfe_wm_update(vfe, output->wm_idx[0],
-				   buf->addr[0], line);
+		for (plane = 0; plane < output->wm_num; plane++)
+			ops->vfe_wm_update(vfe, output->wm_idx[plane],
+					   buf->addr[plane], line);
 		ops->reg_update(vfe, line->id);
 	} else {
 		vfe_buf_add_pending(output, buf);
@@ -655,23 +774,52 @@ int vfe_get_output_v2(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output;
 	unsigned long flags;
+	unsigned int i;
+	u8 pix_wm_mask = 0;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
 	output = &line->output;
 	if (output->state > VFE_OUTPUT_RESERVED) {
 		dev_err(vfe->camss->dev, "Output is running\n");
-		goto error;
+		spin_unlock_irqrestore(&vfe->output_lock, flags);
+		return -EBUSY;
 	}
 
-	output->wm_num = 1;
+	if (vfe_line_is_pix(line) && vfe->res->pix_wm_num) {
+		if (vfe->res->pix_wm_num > ARRAY_SIZE(output->wm_idx))
+			goto error;
 
-	/* Correspondence between VFE line number and WM number.
-	 * line 0 -> RDI 0, line 1 -> RDI1, line 2 -> RDI2, line 3 -> PIX/RDI3
-	 * Note this 1:1 mapping will not work for PIX streams.
-	 */
-	output->wm_idx[0] = line->id;
-	vfe->wm_output_map[line->id] = line->id;
+		/*
+		 * PIX WM0/1 and logical RDI0/1 are different hardware clients
+		 * on gen3 full VFEs. Keep their reservations separate; RDI
+		 * completion still indexes wm_output_map by logical port.
+		 * Validate the entire assignment before changing ownership.
+		 */
+		for (i = 0; i < vfe->res->pix_wm_num; i++) {
+			u8 wm = vfe->res->pix_wm_idx[i];
+
+			if (wm >= ARRAY_SIZE(vfe->wm_output_map) ||
+			    ((vfe->pix_wm_reserved | pix_wm_mask) & BIT(wm)))
+				goto error;
+
+			pix_wm_mask |= BIT(wm);
+		}
+
+		vfe->pix_wm_reserved |= pix_wm_mask;
+		output->wm_num = vfe->res->pix_wm_num;
+		for (i = 0; i < output->wm_num; i++)
+			output->wm_idx[i] = vfe->res->pix_wm_idx[i];
+	} else {
+		output->wm_num = 1;
+
+		/* Correspondence between VFE line number and WM number.
+		 * line 0 -> RDI 0, line 1 -> RDI1, line 2 -> RDI2,
+		 * line 3 -> legacy PIX/RDI3.
+		 */
+		output->wm_idx[0] = line->id;
+		vfe->wm_output_map[line->id] = line->id;
+	}
 
 	output->drop_update_idx = 0;
 
@@ -680,8 +828,9 @@ int vfe_get_output_v2(struct vfe_line *line)
 	return 0;
 
 error:
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	output->wm_num = 0;
 	output->state = VFE_OUTPUT_OFF;
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
 	return -EINVAL;
 }
@@ -724,6 +873,7 @@ static void vfe_reset_output_maps(struct vfe_device *vfe)
 
 	for (i = 0; i < ARRAY_SIZE(vfe->wm_output_map); i++)
 		vfe->wm_output_map[i] = VFE_LINE_NONE;
+	vfe->pix_wm_reserved = 0;
 }
 
 int vfe_reserve_wm(struct vfe_device *vfe, enum vfe_line_id line_id)
@@ -799,8 +949,12 @@ int vfe_put_output(struct vfe_line *line)
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
 
-	for (i = 0; i < output->wm_num; i++)
-		vfe_release_wm(vfe, output->wm_idx[i]);
+	for (i = 0; i < output->wm_num; i++) {
+		if (vfe_line_is_pix(line) && vfe->res->pix_wm_num)
+			vfe->pix_wm_reserved &= ~BIT(output->wm_idx[i]);
+		else
+			vfe_release_wm(vfe, output->wm_idx[i]);
+	}
 
 	output->state = VFE_OUTPUT_OFF;
 
@@ -808,7 +962,7 @@ int vfe_put_output(struct vfe_line *line)
 	return 0;
 }
 
-static int vfe_disable_output(struct vfe_line *line)
+static void vfe_disable_output(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct vfe_output *output = &line->output;
@@ -816,12 +970,14 @@ static int vfe_disable_output(struct vfe_line *line)
 	unsigned int i;
 
 	spin_lock_irqsave(&vfe->output_lock, flags);
-	for (i = 0; i < output->wm_num; i++)
-		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+	for (i = 0; i < output->wm_num; i++) {
+		if (vfe_line_is_pix(line) && vfe->res->hw_ops->vfe_wm_stop_pix)
+			vfe->res->hw_ops->vfe_wm_stop_pix(vfe, output->wm_idx[i]);
+		else
+			vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
+	}
 	output->gen2.active_num = 0;
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
-
-	return vfe_reset(vfe);
 }
 
 /*
@@ -833,21 +989,19 @@ static int vfe_disable_output(struct vfe_line *line)
 int vfe_disable(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
-	int ret;
+	int ret = 0;
 
-	ret = vfe_disable_output(line);
-	if (ret)
-		goto error;
+	vfe_disable_output(line);
 
 	vfe_put_output(line);
 
 	mutex_lock(&vfe->stream_lock);
 
-	vfe->stream_count--;
+	if (--vfe->stream_count == 0)
+		ret = vfe_reset(vfe);
 
 	mutex_unlock(&vfe->stream_lock);
 
-error:
 	return ret;
 }
 
@@ -969,8 +1123,18 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 				u32 tmp;
 				u8 bpp;
 
-				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
+				if (vfe_line_is_pix(&vfe->line[j])) {
+					/*
+					 * The PIX line writes a 1.5-bytes-per-pixel
+					 * YUV output: its bus load is 12 bits per
+					 * pixel, not the 8 of the packed mbus code.
+					 */
+					struct vfe_line *l = &vfe->line[j];
+
+					bpp = camss_format_get_bpp(l->formats, l->nformats,
+								   l->fmt[MSM_VFE_PAD_SRC].code);
+					bpp += bpp / 2;
+					tmp = pixel_clock[j] * bpp / 64;
 				} else {
 					struct vfe_line *l = &vfe->line[j];
 
@@ -1050,8 +1214,18 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 				u32 tmp;
 				u8 bpp;
 
-				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
+				if (vfe_line_is_pix(&vfe->line[j])) {
+					/*
+					 * The PIX line writes a 1.5-bytes-per-pixel
+					 * YUV output: its bus load is 12 bits per
+					 * pixel, not the 8 of the packed mbus code.
+					 */
+					struct vfe_line *l = &vfe->line[j];
+
+					bpp = camss_format_get_bpp(l->formats, l->nformats,
+								   l->fmt[MSM_VFE_PAD_SRC].code);
+					bpp += bpp / 2;
+					tmp = pixel_clock[j] * bpp / 64;
 				} else {
 					struct vfe_line *l = &vfe->line[j];
 
@@ -1368,7 +1542,7 @@ static void vfe_try_format(struct vfe_line *line,
 
 		fmt->code = vfe_src_pad_code(line, fmt->code, 0, code);
 
-		if (line->id == VFE_LINE_PIX) {
+		if (vfe_line_is_pix(line)) {
 			struct v4l2_rect *rect;
 
 			rect = __vfe_get_crop(line, sd_state, which);
@@ -1599,7 +1773,7 @@ static int vfe_set_format(struct v4l2_subdev *sd,
 		vfe_try_format(line, sd_state, MSM_VFE_PAD_SRC, format,
 			       fmt->which);
 
-		if (line->id != VFE_LINE_PIX)
+		if (!vfe_line_is_pix(line))
 			return 0;
 
 		/* Reset sink pad compose selection */
@@ -1633,7 +1807,7 @@ static int vfe_get_selection(struct v4l2_subdev *sd,
 	struct v4l2_rect *rect;
 	int ret;
 
-	if (line->id != VFE_LINE_PIX)
+	if (!vfe_line_is_pix(line))
 		return -EINVAL;
 
 	if (sel->pad == MSM_VFE_PAD_SINK)
@@ -1702,7 +1876,7 @@ static int vfe_set_selection(struct v4l2_subdev *sd,
 	struct v4l2_rect *rect;
 	int ret;
 
-	if (line->id != VFE_LINE_PIX)
+	if (!vfe_line_is_pix(line))
 		return -EINVAL;
 
 	if (sel->target == V4L2_SEL_TGT_COMPOSE &&
@@ -1771,6 +1945,12 @@ static int vfe_init_formats(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 			.height = 1080
 		}
 	};
+	struct vfe_line *line = v4l2_get_subdevdata(sd);
+
+	/* VFE880 PIX receives Bayer; its YUV codes belong on the source pad. */
+	if (vfe_line_is_pix(line) &&
+	    to_vfe(line)->camss->res->version == CAMSS_8650)
+		format.format.code = MEDIA_BUS_FMT_SBGGR10_1X10;
 
 	return vfe_set_format(sd, fh ? fh->state : NULL, &format);
 }
@@ -1918,7 +2098,7 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 		init_completion(&l->output.sof);
 		init_completion(&l->output.reg_update);
 
-		if (i == VFE_LINE_PIX) {
+		if (vfe_line_is_pix(l)) {
 			l->nformats = res->vfe.formats_pix->nformats;
 			l->formats = res->vfe.formats_pix->formats;
 		} else {
@@ -2073,7 +2253,7 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		v4l2_subdev_init(sd, &vfe_v4l2_ops);
 		sd->internal_ops = &vfe_v4l2_internal_ops;
 		sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
-		if (i == VFE_LINE_PIX && vfe->res->is_lite == false)
+		if (vfe_line_is_pix(&vfe->line[i]))
 			snprintf(sd->name, ARRAY_SIZE(sd->name), "%s%d_%s",
 				 MSM_VFE_NAME, vfe->id, "pix");
 		else
@@ -2107,7 +2287,7 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		}
 
 		video_out->ops = &vfe->video_ops;
-		if (i == VFE_LINE_PIX) {
+		if (vfe_line_is_pix(&vfe->line[i])) {
 			video_out->bpl_alignment = vfe_bpl_align_pix(vfe);
 			video_out->line_based = 1;
 		} else {

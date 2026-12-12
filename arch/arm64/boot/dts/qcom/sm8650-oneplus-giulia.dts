@@ -5,6 +5,7 @@
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/media/video-interfaces.h>
 #include <dt-bindings/clock/qcom,sm8650-camcc.h>
+#include <dt-bindings/firmware/qcom,scm.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
@@ -117,16 +118,16 @@
 		pinctrl-0 = <&mi2s1_default>;
 
 		audio-routing = "IN1_HPHL", "HPHL_OUT",
-						"IN2_HPHR", "HPHR_OUT",
-						"AMIC1", "MIC BIAS1",
-						"AMIC2", "MIC BIAS2",
-						"AMIC3", "MIC BIAS4",
-						"AMIC4", "MIC BIAS3",
-						"AMIC5", "MIC BIAS1",
-						"TX SWR_INPUT0", "ADC1_OUTPUT",
-						"TX SWR_INPUT1", "ADC2_OUTPUT",
-						"TX SWR_INPUT2", "ADC3_OUTPUT",
-						"TX SWR_INPUT3", "ADC4_OUTPUT";
+				"IN2_HPHR", "HPHR_OUT",
+				"AMIC1", "MIC BIAS1",
+				"AMIC2", "MIC BIAS2",
+				"AMIC3", "MIC BIAS3",
+				"AMIC4", "MIC BIAS3",
+				"AMIC5", "MIC BIAS4",
+				"TX SWR_INPUT0", "ADC1_OUTPUT",
+				"TX SWR_INPUT1", "ADC2_OUTPUT",
+				"TX SWR_INPUT2", "ADC3_OUTPUT",
+				"TX SWR_INPUT3", "ADC4_OUTPUT";
 
 		wcd-playback-dai-link {
 			link-name = "WCD Playback";
@@ -136,6 +137,7 @@
 			};
 
 			codec {
+				/* WCD939x DAI 0 is RX/playback, DAI 1 is TX/capture. */
 				sound-dai = <&wcd939x 0>, <&swr1 0>, <&lpass_rxmacro 0>;
 			};
 
@@ -152,7 +154,8 @@
 			};
 
 			codec {
-				sound-dai = <&wcd939x 1>, <&swr2 0>, <&lpass_txmacro 0>;
+				/* SWR2 Pin 0 is playback; Pin 1 is the first capture DAI. */
+				sound-dai = <&wcd939x 1>, <&swr2 1>, <&lpass_txmacro 0>;
 			};
 
 			platform {
@@ -198,10 +201,10 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&wcd_default>;
 
-		qcom,micbias1-microvolt = <1800000>;
-		qcom,micbias2-microvolt = <1800000>;
-		qcom,micbias3-microvolt = <1800000>;
-		qcom,micbias4-microvolt = <1800000>;
+		qcom,micbias1-microvolt = <2700000>;
+		qcom,micbias2-microvolt = <2700000>;
+		qcom,micbias3-microvolt = <2700000>;
+		qcom,micbias4-microvolt = <2700000>;
 		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
 		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
 		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
@@ -329,7 +332,8 @@
 	fingerprint {
 		compatible = "goodix,gf3626";
 
-		reset-gpios = <&tlmm 89 GPIO_ACTIVE_LOW>;
+		/* Vendor "uff,gpio_reset = <tlmm 89 0x0>" is active-HIGH. */
+		reset-gpios = <&tlmm 89 GPIO_ACTIVE_HIGH>;
 		vdd-supply = <&vreg_l14b_3p2>;
 
 		firmware-name = "uff_jv";
@@ -904,6 +908,28 @@
 			};
 		};
 	};
+
+	/*
+	 * Focus lens of the main camera.
+	 *
+	 * Downstream (qcom,actuator0) sits on the same CCI master as the
+	 * sensor (cci-master = 1) and is fed by cam_vio plus cam_vaf, the
+	 * same two rails the sensor already lists.  The vendor driver uses
+	 * slave address 0x18 in 8-bit form, i.e. 0x0c here; DW9827C answers
+	 * on 0x74 instead, which is why the compatible string picks one.
+	 */
+	ak7316: lens@c {
+		compatible = "asahi-kasei,ak7316";
+		reg = <0x0c>;
+
+		clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <19200000>;
+		clock-names = "mclk";
+
+		vio-supply = <&vreg_l5m_1p8>;
+		vaf-supply = <&vreg_l7m_2p96>;
+	};
 };
 
 &cci1 {
@@ -978,7 +1004,13 @@
 		port {
 			imx480_ep: endpoint {
 				remote-endpoint = <&csiphy4_ep>;
-				data-lanes = <0 1 2 3>;
+				data-lanes = <3 2 1 0>;  /* vendor lane_assign 0x3210 */
+				/*
+				 * Front camera timing, measured on the vendor
+				 * stack: D-PHY, 4 lanes, lane_assign 0x3210
+				 * (hence the reversed data-lanes above) and a
+				 * 1459.2 Mbps/lane link, i.e. 729.6 MHz.
+				 */
 				link-frequencies = /bits/ 64 <729600000>;
 			};
 		};
@@ -1351,9 +1383,24 @@
 
 		reset-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
 
-		/* HDR: DCI-P3 panel, 2000 nits peak (from vendor DT). */
+		/*
+		 * HDR: DCI-P3 panel.  The vendor DT has two peak values:
+		 * 0x401640 (420 nits) for normal operation and 0x1312d00
+		 * (2000 nits) which is only reachable in HBM mode, used by the
+		 * under-display fingerprint reader.  Advertising the HBM peak
+		 * would compress all PQ content onto a brightness the panel only
+		 * reaches in HBM, which washes the whole screen out.
+		 *
+		 * The value below is not the panel peak but the luminance that
+		 * maps onto full panel code: KWin delivers PQ with a 203 nit
+		 * reference white (BT.2408 diffuse white), and 203 makes exactly
+		 * that white land on 1.0.  Other values shift the whole tone
+		 * curve and wash the picture out.
+		 *
+		 * Can be overridden with the msm.hdr_peak_nits module parameter.
+		 */
 		hdr-enabled;
-		hdr-peak-brightness = <2000>;
+		hdr-peak-brightness = <203>;
 
 		pinctrl-names = "default", "sleep";
 		pinctrl-0 = <&disp0_reset_n_active>, <&mdp_vsync>;

@@ -3,6 +3,8 @@
 
 #include <linux/kernel.h>
 #include <linux/slab.h>
+#include <linux/firmware.h>
+#include <linux/unaligned.h>
 #include <linux/soc/qcom/apr.h>
 #include <sound/soc.h>
 #include <sound/soc-dai.h>
@@ -53,6 +55,14 @@ struct apm_container_obj  {
 	/* Container proc domain id */
 	struct apm_prop_data domain_data;
 	struct apm_cont_prop_id_domain domain;
+
+	/* Container parent / heap ids (needed by GLOBAL_DEV voice containers) */
+	struct apm_prop_data parent_data;
+	struct apm_cont_prop_id_parent_container parent;
+	struct apm_prop_data heap_data;
+	struct apm_cont_prop_id_headp_id heap;
+	struct apm_prop_data peer_data;
+	struct apm_cont_prop_id_peer_heap_id peer;
 } __packed;
 
 struct apm_container_params  {
@@ -98,6 +108,81 @@ struct apm_prop_list_params {
 } __packed;
 
 #define APM_MOD_PROP_PSIZE(p, n) ALIGN(struct_size(p, mod_prop_obj, n), 8)
+
+/*
+ * Optional raw module parameters to be embedded in APM_CMD_GRAPH_OPEN.
+ *
+ * Vendor voice graphs (e.g. the OPVE module 0x1700e900) are rejected by the
+ * DSP at graph-open time unless their non-persistent ACDB calibration blobs
+ * are supplied as module properties in the graph-open payload.  The blobs are
+ * read from /lib/firmware/qcom/apm-g<graph-id>-open-params.bin, in the ACDB
+ * non-persistent calibration format:
+ *
+ *   [u32 iid][u32 pid][u32 size][u32 error][data, padded to 8 bytes]
+ */
+#define APM_MAX_OPEN_PARAMS	32
+
+struct apm_open_param {
+	u32 iid;
+	u32 pid;
+	u32 size;
+	const u8 *data;
+};
+
+struct apm_open_params {
+	struct apm_open_param param[APM_MAX_OPEN_PARAMS];
+	int num;
+	const struct firmware *fw;
+};
+
+static void apm_load_open_params(struct device *dev, u32 graph_id,
+				 struct apm_open_params *op)
+{
+	char name[64];
+	const struct firmware *fw;
+	const u8 *buf;
+	size_t off = 0;
+
+	memset(op, 0, sizeof(*op));
+
+	snprintf(name, sizeof(name), "qcom/apm-g%u-open-params.bin", graph_id);
+	if (request_firmware(&fw, name, dev))
+		return;
+
+	buf = fw->data;
+	while (off + 16 <= fw->size && op->num < APM_MAX_OPEN_PARAMS) {
+		u32 iid = get_unaligned_le32(buf + off);
+		u32 pid = get_unaligned_le32(buf + off + 4);
+		u32 size = get_unaligned_le32(buf + off + 8);
+
+		if (off + 16 + size > fw->size)
+			break;
+
+		op->param[op->num].iid = iid;
+		op->param[op->num].pid = pid;
+		op->param[op->num].size = size;
+		op->param[op->num].data = buf + off + 16;
+		op->num++;
+		off += 16 + ALIGN(size, 8);
+	}
+
+	op->fw = fw;
+}
+
+static u32 apm_extra_props_size(const struct apm_open_params *op, u32 iid)
+{
+	u32 size = 0;
+	int i;
+
+	for (i = 0; i < op->num; i++) {
+		if (op->param[i].iid != iid)
+			continue;
+		size += ALIGN(8 + op->param[i].size, 8);
+	}
+
+	return size;
+}
+
 
 /* Module Connections */
 struct apm_mod_conn_list_params {
@@ -152,6 +237,13 @@ struct apm_i2s_module_intf_cfg {
 
 #define APM_I2S_INTF_CFG_PSIZE ALIGN(sizeof(struct apm_i2s_module_intf_cfg), 8)
 
+struct apm_audio_if_module_intf_cfg {
+	struct apm_module_param_data param_data;
+	struct param_id_audio_if_intf_cfg cfg;
+} __packed;
+
+#define APM_AUDIO_IF_INTF_CFG_PSIZE ALIGN(sizeof(struct apm_audio_if_module_intf_cfg), 8)
+
 struct apm_module_hw_ep_mf_cfg {
 	struct apm_module_param_data param_data;
 	struct param_id_hw_ep_mf mf;
@@ -167,6 +259,13 @@ struct apm_module_frame_size_factor_cfg {
 } __packed;
 
 #define APM_FS_CFG_PSIZE ALIGN(sizeof(struct apm_module_frame_size_factor_cfg), 8)
+
+struct apm_module_hw_ep_frame_duration_cfg {
+	struct apm_module_param_data param_data;
+	struct param_id_hw_ep_frame_duration frame_duration;
+} __packed;
+
+#define APM_HW_EP_FRAME_DURATION_PSIZE ALIGN(sizeof(struct apm_module_hw_ep_frame_duration_cfg), 8)
 
 struct apm_module_hw_ep_power_mode_cfg {
 	struct apm_module_param_data param_data;
@@ -294,11 +393,23 @@ EXPORT_SYMBOL_GPL(audioreach_alloc_apm_cmd_pkt);
 
 void audioreach_set_default_channel_mapping(u8 *ch_map, int num_channels)
 {
+	int i;
+
+	/* Config objects are reused between streams; drop a stale tail so a
+	 * wider previous stream cannot leave extra Codec DMA channels enabled.
+	 */
+	for (i = num_channels; i < AR_PCM_MAX_NUM_CHANNEL; i++)
+		ch_map[i] = 0;
+
 	if (num_channels == 1) {
 		ch_map[0] =  PCM_CHANNEL_FL;
 	} else if (num_channels == 2) {
 		ch_map[0] =  PCM_CHANNEL_FL;
 		ch_map[1] =  PCM_CHANNEL_FR;
+	} else if (num_channels == 3) {
+		ch_map[0] =  PCM_CHANNEL_FL;
+		ch_map[1] =  PCM_CHANNEL_FR;
+		ch_map[2] =  PCM_CHANNEL_FC;
 	} else if (num_channels == 4) {
 		ch_map[0] =  PCM_CHANNEL_FL;
 		ch_map[1] =  PCM_CHANNEL_FR;
@@ -314,7 +425,7 @@ static void apm_populate_container_config(struct apm_container_obj *cfg,
 
 	/* Container Config */
 	cfg->container_cfg.container_id = cont->container_id;
-	cfg->container_cfg.num_prop = 4;
+	cfg->container_cfg.num_prop = 7;
 
 	/* Capability list */
 	cfg->cap_data.prop_id = APM_CONTAINER_PROP_ID_CAPABILITY_LIST;
@@ -336,6 +447,21 @@ static void apm_populate_container_config(struct apm_container_obj *cfg,
 	cfg->domain_data.prop_id = APM_CONTAINER_PROP_ID_PROC_DOMAIN;
 	cfg->domain_data.prop_size = sizeof(struct apm_cont_prop_id_domain);
 	cfg->domain.proc_domain = cont->proc_domain;
+
+	/* Parent container id */
+	cfg->parent_data.prop_id = APM_CONTAINER_PROP_ID_PARENT_CONTAINER_ID;
+	cfg->parent_data.prop_size = sizeof(struct apm_cont_prop_id_parent_container);
+	cfg->parent.parent_container_id = 0xFFFFFFFF;
+
+	/* Heap id */
+	cfg->heap_data.prop_id = APM_CONTAINER_PROP_ID_HEAP_ID;
+	cfg->heap_data.prop_size = sizeof(struct apm_cont_prop_id_headp_id);
+	cfg->heap.heap_id = APM_CONT_HEAP_DEFAULT;
+
+	/* Peer heap id (modem shared heap for voice containers) */
+	cfg->peer_data.prop_id = APM_CONTAINER_PROP_ID_PEER_HEAP_ID;
+	cfg->peer_data.prop_size = sizeof(struct apm_cont_prop_id_peer_heap_id);
+	cfg->peer.heap_id = APM_CONT_HEAP_DEFAULT;
 }
 
 static void apm_populate_sub_graph_config(struct apm_sub_graph_data *cfg,
@@ -360,9 +486,13 @@ static void apm_populate_sub_graph_config(struct apm_sub_graph_data *cfg,
 	cfg->sid.scenario_id = sg->scenario_id;
 }
 
-static void apm_populate_module_prop_obj(struct apm_mod_prop_obj *obj,
-					 const struct audioreach_module *module)
+static u32 apm_populate_module_prop_obj(struct apm_mod_prop_obj *obj,
+					const struct audioreach_module *module,
+					const struct apm_open_params *op)
 {
+	u8 *p = (u8 *)obj + sizeof(*obj);
+	u32 extra = 0;
+	int i;
 
 	obj->instance_id = module->instance_id;
 	obj->num_props = 1;
@@ -370,6 +500,26 @@ static void apm_populate_module_prop_obj(struct apm_mod_prop_obj *obj,
 	obj->prop_data_1.prop_size = APM_MODULE_PROP_ID_PORT_INFO_SZ;
 	obj->prop_id_port.max_ip_port = module->max_ip_port;
 	obj->prop_id_port.max_op_port = module->max_op_port;
+
+	for (i = 0; i < op->num; i++) {
+		const struct apm_open_param *pp = &op->param[i];
+		u32 padded;
+
+		if (pp->iid != module->instance_id)
+			continue;
+
+		padded = ALIGN(pp->size, 8);
+		put_unaligned_le32(pp->pid, p);
+		put_unaligned_le32(pp->size, p + 4);
+		memcpy(p + 8, pp->data, pp->size);
+		memset(p + 8 + pp->size, 0, padded - pp->size);
+
+		p += 8 + padded;
+		extra += 8 + padded;
+		obj->num_props++;
+	}
+
+	return sizeof(*obj) + extra;
 }
 
 static void apm_populate_module_list_obj(struct apm_mod_list_obj *obj,
@@ -394,14 +544,15 @@ static void audioreach_populate_graph(struct q6apm *apm,
 				      const struct audioreach_graph_info *info,
 				      struct apm_graph_open_params *open,
 				      const struct list_head *sg_list,
-				      int num_sub_graphs)
+				      int num_sub_graphs,
+				      const struct apm_open_params *op)
 {
 	struct apm_mod_conn_list_params *mc_data = open->mod_conn_list_data;
 	struct apm_module_list_params *ml_data = open->mod_list_data;
 	struct apm_prop_list_params *mp_data = open->mod_prop_data;
 	struct apm_container_params *c_data = open->cont_data;
 	struct apm_sub_graph_params *sg_data = open->sg_data;
-	int ncontainer = 0, nmodule = 0, nconn = 0;
+	int ncontainer = 0, nconn = 0;
 	struct apm_mod_prop_obj *module_prop_obj;
 	struct audioreach_container *container;
 	struct apm_module_conn_obj *conn_obj;
@@ -409,6 +560,7 @@ static void audioreach_populate_graph(struct q6apm *apm,
 	struct audioreach_sub_graph *sg;
 	struct apm_container_obj *cobj;
 	struct apm_mod_list_obj *mlobj;
+	u32 prop_off = 0;
 	int i = 0;
 
 	mlobj = &ml_data->mod_list_obj[0];
@@ -437,8 +589,8 @@ static void audioreach_populate_graph(struct q6apm *apm,
 			list_for_each_entry(module, &container->modules_list, node) {
 				int pn;
 
-				module_prop_obj = &mp_data->mod_prop_obj[nmodule++];
-				apm_populate_module_prop_obj(module_prop_obj, module);
+				module_prop_obj = (void *)mp_data->mod_prop_obj + prop_off;
+				prop_off += apm_populate_module_prop_obj(module_prop_obj, module, op);
 
 				if (!module->max_op_port)
 					continue;
@@ -485,11 +637,32 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 	int num_sub_graphs = 0;
 	int num_modules = 0;
 	int num_modules_list;
+	struct apm_open_params op;
+	u32 extra_sz = 0;
 	struct gpr_pkt *pkt;
 	void *p;
+	char name[64];
+	const struct firmware *raw_fw;
+	struct gpr_pkt *raw_pkt;
+
+	snprintf(name, sizeof(name), "qcom/apm-g%u-graph-open.bin", info->id);
+	if (!request_firmware(&raw_fw, name, apm->dev)) {
+		raw_pkt = audioreach_alloc_apm_cmd_pkt(raw_fw->size,
+						       APM_CMD_GRAPH_OPEN, 0);
+		if (!IS_ERR(raw_pkt)) {
+			memcpy((void *)raw_pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE,
+			       raw_fw->data, raw_fw->size);
+			/* The raw payload replaces the tplg module/port layout. */
+			((struct audioreach_graph_info *)info)->raw_open = true;
+		}
+		release_firmware(raw_fw);
+		return raw_pkt;
+	}
 
 	sg_list = &info->sg_list;
 	ml_sz = 0;
+
+	apm_load_open_params(apm->dev, info->id, &op);
 
 	/* add FE-BE connections */
 	if (info->dst_mod_inst_id && info->src_mod_inst_id)
@@ -505,6 +678,7 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 
 			list_for_each_entry(module, &container->modules_list, node) {
 				num_connections += module->num_connections;
+				extra_sz += apm_extra_props_size(&op, module->instance_id);
 			}
 		}
 	}
@@ -515,13 +689,16 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 
 	ml_sz = ALIGN(ml_sz, 8);
 
-	mp_sz = APM_MOD_PROP_PSIZE(mprop, num_modules);
+	mp_sz = APM_MOD_PROP_PSIZE(mprop, num_modules) + extra_sz;
 	mc_sz =	APM_MOD_CONN_PSIZE(mcon, num_connections);
 
 	payload_size = sg_sz + cont_sz + ml_sz + mp_sz + mc_sz;
 	pkt = audioreach_alloc_apm_cmd_pkt(payload_size, APM_CMD_GRAPH_OPEN, 0);
-	if (IS_ERR(pkt))
+	if (IS_ERR(pkt)) {
+		if (op.fw)
+			release_firmware(op.fw);
 		return pkt;
+	}
 
 	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
 
@@ -570,7 +747,10 @@ void *audioreach_alloc_graph_pkt(struct q6apm *apm,
 	params.mod_conn_list_data->num_connections = num_connections;
 	p += mc_sz;
 
-	audioreach_populate_graph(apm, info, &params, sg_list, num_sub_graphs);
+	audioreach_populate_graph(apm, info, &params, sg_list, num_sub_graphs, &op);
+
+	if (op.fw)
+		release_firmware(op.fw);
 
 	return pkt;
 }
@@ -703,6 +883,7 @@ static int audioreach_codec_dma_set_media_format(struct q6apm_graph *graph,
 	int pm_sz = APM_HW_EP_PMODE_CFG_PSIZE;
 	int size = ic_sz + ep_sz + fs_sz + pm_sz;
 	void *p;
+	int i;
 
 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
 	if (IS_ERR(pkt))
@@ -741,7 +922,12 @@ static int audioreach_codec_dma_set_media_format(struct q6apm_graph *graph,
 
 	intf_cfg->cfg.lpaif_type = module->hw_interface_type;
 	intf_cfg->cfg.intf_index = module->hw_interface_idx;
-	intf_cfg->cfg.active_channels_mask = (1 << cfg->num_channels) - 1;
+	intf_cfg->cfg.active_channels_mask = 0;
+	/* Convert the physical channel mapping into a bit field */
+	for (i = 0; i < AR_PCM_MAX_NUM_CHANNEL; i++)
+		if (cfg->channel_map[i])
+			intf_cfg->cfg.active_channels_mask |= BIT(i);
+
 	p += ic_sz;
 
 	pm_cfg = p;
@@ -840,7 +1026,7 @@ static int audioreach_mfc_set_media_format(struct q6apm_graph *graph,
 	uint32_t num_channels = cfg->num_channels;
 	int payload_size = APM_MFC_CFG_PSIZE(media_format, num_channels) +
 				APM_MODULE_PARAM_DATA_SIZE;
-	int i;
+	int i, j;
 	void *p;
 
 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(payload_size, APM_CMD_SET_CFG, 0);
@@ -860,8 +1046,12 @@ static int audioreach_mfc_set_media_format(struct q6apm_graph *graph,
 	media_format->sample_rate = cfg->sample_rate;
 	media_format->bit_width = cfg->bit_width;
 	media_format->num_channels = cfg->num_channels;
-	for (i = 0; i < num_channels; i++)
-		media_format->channel_mapping[i] = cfg->channel_map[i];
+	/* Convert the physical mapping to a logical mapping of the channels */
+	for (i = 0, j = 0; i < AR_PCM_MAX_NUM_CHANNEL && j < cfg->num_channels; i++) {
+		if (!cfg->channel_map[i])
+			continue;
+		media_format->channel_mapping[j++] = cfg->channel_map[i];
+	}
 
 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
 }
@@ -1042,6 +1232,81 @@ static int audioreach_i2s_set_media_format(struct q6apm_graph *graph,
 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
 }
 
+static int audioreach_audio_if_set_media_format(struct q6apm_graph *graph,
+						const struct audioreach_module *module,
+						const struct audioreach_module_config *cfg)
+{
+	struct apm_module_hw_ep_frame_duration_cfg *fd_cfg;
+	struct apm_module_param_data *param_data;
+	struct apm_audio_if_module_intf_cfg *intf_cfg;
+	struct apm_module_hw_ep_mf_cfg *hw_cfg;
+	int ic_sz = APM_AUDIO_IF_INTF_CFG_PSIZE;
+	int ep_sz = APM_HW_EP_CFG_PSIZE;
+	int fd_sz = APM_HW_EP_FRAME_DURATION_PSIZE;
+	int size = ic_sz + ep_sz + fd_sz;
+	u32 slot_mask = cfg->slot_mask ? cfg->slot_mask : module->slot_mask;
+	u16 nslots_per_frame = cfg->nslots_per_frame ?
+				 (u16)cfg->nslots_per_frame : module->nslots_per_frame;
+	u16 slot_width = cfg->slot_width ? (u16)cfg->slot_width : module->slot_width;
+	void *p;
+
+	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(size, APM_CMD_SET_CFG, 0);
+	if (IS_ERR(pkt))
+		return PTR_ERR(pkt);
+
+	p = (void *)pkt + GPR_HDR_SIZE + APM_CMD_HDR_SIZE;
+	intf_cfg = p;
+
+	param_data = &intf_cfg->param_data;
+	param_data->module_instance_id = module->instance_id;
+	param_data->error_code = 0;
+	param_data->param_id = PARAM_ID_AUDIO_IF_INTF_CFG;
+	param_data->param_size = ic_sz - APM_MODULE_PARAM_DATA_SIZE;
+	intf_cfg->cfg.qaif_type = module->qaif_type;
+	intf_cfg->cfg.intf_idx = (u16)module->hw_interface_idx;
+	intf_cfg->cfg.intf_mode = module->intf_mode;
+	intf_cfg->cfg.ctrl_data_out_enable = module->ctrl_data_out_enable;
+	intf_cfg->cfg.active_slot_mask = slot_mask;
+	intf_cfg->cfg.nslots_per_frame = nslots_per_frame;
+	intf_cfg->cfg.slot_width = slot_width;
+	intf_cfg->cfg.active_lane_mask = module->active_lane_mask;
+	intf_cfg->cfg.frame_sync_rate = module->frame_sync_rate;
+	intf_cfg->cfg.frame_sync_src = module->sync_src;
+	intf_cfg->cfg.frame_sync_mode = module->sync_mode;
+	intf_cfg->cfg.invert_frame_sync_pulse = module->ctrl_invert_sync_pulse;
+	intf_cfg->cfg.frame_sync_data_delay = module->ctrl_sync_data_delay;
+	intf_cfg->cfg.bit_clk_type = module->bit_clk_type;
+	intf_cfg->cfg.inv_int_bit_clk = module->inv_int_bit_clk;
+	intf_cfg->cfg.inv_ext_bit_clk = module->inv_ext_bit_clk;
+
+	p += ic_sz;
+	hw_cfg = p;
+	param_data = &hw_cfg->param_data;
+	param_data->module_instance_id = module->instance_id;
+	param_data->error_code = 0;
+	param_data->param_id = PARAM_ID_HW_EP_MF_CFG;
+	param_data->param_size = ep_sz - APM_MODULE_PARAM_DATA_SIZE;
+
+	hw_cfg->mf.sample_rate = cfg->sample_rate;
+	hw_cfg->mf.bit_width = cfg->bit_width;
+	hw_cfg->mf.num_channels = cfg->num_channels;
+	hw_cfg->mf.data_format = module->data_format;
+
+	p += ep_sz;
+	fd_cfg = p;
+	param_data = &fd_cfg->param_data;
+	param_data->module_instance_id = module->instance_id;
+	param_data->error_code = 0;
+	param_data->param_id = PARAM_ID_HW_EP_FRAME_DURATION;
+	param_data->param_size = fd_sz - APM_MODULE_PARAM_DATA_SIZE;
+	fd_cfg->frame_duration.frame_duration_in_us = AUDIO_IF_FRAME_DURATION_US;
+	fd_cfg->frame_duration.allow_frame_duration_normalization = AUDIO_IF_FRAME_DURATION_NORMALIZATION_ENABLE;
+	fd_cfg->frame_duration.min_normalized_frame_dur_us = AUDIO_IF_FRAME_DURATION_MIN_US;
+	fd_cfg->frame_duration.max_normalized_frame_dur_us = AUDIO_IF_FRAME_DURATION_MAX_US;
+
+	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
+}
+
 static int audioreach_logging_set_media_format(struct q6apm_graph *graph,
 					       const struct audioreach_module *module)
 {
@@ -1080,6 +1345,7 @@ static int audioreach_pcm_set_media_format(struct q6apm_graph *graph,
 	struct apm_pcm_module_media_fmt_cmd *cfg;
 	struct apm_module_param_data *param_data;
 	int payload_size;
+	int i, j;
 
 	if (num_channels > 4) {
 		dev_err(graph->dev, "Error: Invalid channels (%d)!\n", num_channels);
@@ -1113,7 +1379,12 @@ static int audioreach_pcm_set_media_format(struct q6apm_graph *graph,
 	media_cfg->num_channels = mcfg->num_channels;
 	media_cfg->q_factor = mcfg->bit_width - 1;
 	media_cfg->bits_per_sample = mcfg->bit_width;
-	memcpy(media_cfg->channel_mapping, mcfg->channel_map, mcfg->num_channels);
+	/* Convert the physical mapping to a logical mapping of the channels */
+	for (i = 0, j = 0; i < AR_PCM_MAX_NUM_CHANNEL && j < mcfg->num_channels; i++) {
+		if (!mcfg->channel_map[i])
+			continue;
+		media_cfg->channel_mapping[j++] = mcfg->channel_map[i];
+	}
 
 	return q6apm_send_cmd_sync(graph->apm, pkt, 0);
 }
@@ -1163,6 +1434,7 @@ static int audioreach_shmem_set_media_format(struct q6apm_graph *graph,
 	struct payload_media_fmt_pcm *cfg;
 	struct media_format *header;
 	int rc, payload_size;
+	int i, j;
 	void *p;
 
 	if (num_channels > 4) {
@@ -1202,7 +1474,12 @@ static int audioreach_shmem_set_media_format(struct q6apm_graph *graph,
 		cfg->q_factor = mcfg->bit_width - 1;
 		cfg->endianness = PCM_LITTLE_ENDIAN;
 		cfg->num_channels = mcfg->num_channels;
-		memcpy(cfg->channel_mapping, mcfg->channel_map, mcfg->num_channels);
+		/* Convert the physical mapping to a logical mapping of the channels */
+		for (i = 0, j = 0; i < AR_PCM_MAX_NUM_CHANNEL && j < cfg->num_channels; i++) {
+			if (!mcfg->channel_map[i])
+				continue;
+			cfg->channel_mapping[j++] = mcfg->channel_map[i];
+		}
 	} else {
 		rc = audioreach_set_compr_media_format(header, p, mcfg);
 		if (rc)
@@ -1279,7 +1556,7 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
 	struct apm_module_sp_vi_ex_mode_cfg *ex_cfg;
 	int op_sz, cm_sz, ex_sz;
 	struct apm_module_param_data *param_data;
-	int rc, i, payload_size;
+	int rc, i, payload_size, j;
 	struct gpr_pkt *pkt;
 	void *p;
 
@@ -1320,14 +1597,19 @@ static int audioreach_speaker_protection_vi(struct q6apm_graph *graph,
 	param_data->param_size = cm_sz - APM_MODULE_PARAM_DATA_SIZE;
 
 	cm_cfg->cfg.num_channels = num_channels * 2;
-	for (i = 0; i < num_channels; i++) {
+	/* Convert the physical mapping to a logical mapping of the channels */
+	for (i = 0, j = 0; i < AR_PCM_MAX_NUM_CHANNEL && j < num_channels; i++) {
+		if (!mcfg->channel_map[i])
+			continue;
 		/*
 		 * Map speakers into Vsense and then Isense of each channel.
 		 * E.g. for PCM_CHANNEL_FL and PCM_CHANNEL_FR to:
 		 * [1, 2, 3, 4]
 		 */
-		cm_cfg->cfg.channel_mapping[2 * i] = (mcfg->channel_map[i] - 1) * 2 + 1;
-		cm_cfg->cfg.channel_mapping[2 * i + 1] = (mcfg->channel_map[i] - 1) * 2 + 2;
+		cm_cfg->cfg.channel_mapping[2 * j] = (mcfg->channel_map[i] - 1) * 2 + 1;
+		cm_cfg->cfg.channel_mapping[2 * j + 1] = (mcfg->channel_map[i] - 1) * 2 + 2;
+
+		++j;
 	}
 
 	p += cm_sz;
@@ -1410,6 +1692,10 @@ int audioreach_set_media_format(struct q6apm_graph *graph,
 		rc = audioreach_speaker_protection_vi(graph, module, cfg);
 		if (!rc)
 			rc = audioreach_module_enable(graph, module, true);
+		break;
+	case MODULE_ID_AUDIO_IF_SOURCE:
+	case MODULE_ID_AUDIO_IF_SINK:
+		rc = audioreach_audio_if_set_media_format(graph, module, cfg);
 		break;
 
 	default:

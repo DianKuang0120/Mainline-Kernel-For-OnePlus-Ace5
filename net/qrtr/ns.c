@@ -212,6 +212,7 @@ static void lookup_notify(struct sockaddr_qrtr *to, struct qrtr_server *srv,
 		pr_err("failed to send lookup notification\n");
 }
 
+/* Announce the list of servers registered on the local node */
 static int announce_servers(struct sockaddr_qrtr *sq)
 {
 	struct qrtr_server *srv;
@@ -326,6 +327,18 @@ static int server_del(struct qrtr_node *node, unsigned int port, bool bcast)
 	return 0;
 }
 
+/*
+ * Reply with our own HELLO before announcing anything.
+ *
+ * The peer only accepts non-HELLO packets once it has received a HELLO from
+ * us, and af_qrtr refuses to transmit anything but HELLO on an endpoint whose
+ * handshake has not completed (see the hello_sent gate in qrtr_node_enqueue).
+ * The endpoint-level HELLO scheduled at registration time is sent before the
+ * modem has booted, so it is lost; without this reply hello_sent stays false
+ * and every service announcement below is dropped with -EAGAIN.  The modem
+ * then never learns about tftp/rmtfs and stalls in init until the firmware
+ * watchdog fires.
+ */
 static int say_hello(struct sockaddr_qrtr *dest)
 {
 	struct qrtr_ctrl_pkt pkt;
@@ -349,7 +362,6 @@ static int say_hello(struct sockaddr_qrtr *dest)
 	return ret;
 }
 
-/* Announce the list of servers registered on the local node */
 static int ctrl_cmd_hello(struct sockaddr_qrtr *sq)
 {
 	int ret;
@@ -773,10 +785,6 @@ int qrtr_ns_init(void)
 	qrtr_ns.bcast_sq.sq_family = AF_QIPCRTR;
 	qrtr_ns.bcast_sq.sq_node = QRTR_NODE_BCAST;
 	qrtr_ns.bcast_sq.sq_port = QRTR_PORT_CTRL;
-
-	ret = say_hello(&qrtr_ns.bcast_sq);
-	if (ret < 0)
-		goto err_wq;
 
 	/* As the qrtr ns socket owner and creator is the same module, we have
 	 * to decrease the qrtr module reference count to guarantee that it
